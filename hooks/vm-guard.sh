@@ -1,66 +1,78 @@
 #!/usr/bin/env bash
 # hooks/vm-guard.sh — PVE qm-hook (pre-start) for P2P GPU VMs. SAFETY CONTRACT:
-#   * one VM at a time per GPU (vfio does not share)
-#   * fail CLOSED if a GPU reports reset methods (reset_available non-empty on
-#     some firmware means FLR/SBR paths can wedge GPU firmware mid-experiment)
-#   * GPUs must be bound to vfio-pci before QEMU starts (we bind here)
-#   * re-clear ACS at every start (platform/firmware re-latches at unpredictable
-#     events; the clear is idempotent and cheap)
-# Register in /etc/pve/qemu-server/hooks.conf (adapt names to your distro):
+#   * config-declared GPU ownership per VM (OWNER_<vmid> in /etc/gpu-p2p.conf)
+#   * cross-VM exclusion PER SET: VMs owning disjoint GPU sets may run
+#     CONCURRENTLY; claiming a GPU whose owner-VM is RUNNING is REFUSED
+#     (learned the hard way: a vacuous guard that resets live GPUs
+#     mid-benchmark is worse than none)
+#   * fail CLOSED if a GPU reports reset methods (reset_available non-empty —
+#     FLR/SBR paths there can wedge GPU firmware mid-experiment)
+#   * BAR0 must be host-assigned before a P2P VM may start
+#   * GPUs bound to vfio-pci here (before QEMU starts)
+#   * re-clear ACS at every start (idempotent; firmware re-latches unpredictably)
+# Register: /etc/pve/qemu-server/hooks.conf ->
 #   [ -hooksdescription p2p-gpu- ]
 #   hooks: /var/lib/vz/snippets/vm-guard.sh
-# Requires /etc/gpu-p2p.conf (GPUS, GPU_REGEX, P2P_VMIDS).
-# NOTE: proven on Proxmox VE 9 hook semantics; on other hypervisors adapt the
-# parsing section only — the guard logic is generic. MIT licensed.
+# Requires /etc/gpu-p2p.conf — see etc/gpu-p2p.conf in this repo for the
+# GPUS / SET_x / OWNER_<vmid> format. Proven on Proxmox VE 9 hook semantics;
+# on other hypervisors adapt the parsing section only — guard logic is generic.
+# MIT licensed.
 set -u
 VMID="$1"; PHASE="${2:-}"
 . /etc/gpu-p2p.conf
 [ "$PHASE" = "pre-start" ] || exit 0
-
-# Collect GPU host BDFs this VM claims: config hostpci* entries + raw args.
-CLAIMED=""
 CFG="/etc/pve/qemu-server/$VMID.conf"
 [ -f "$CFG" ] || exit 0
-for line in $(grep -oE 'hostpci[0-9]+: [^ ]+' "$CFG" | awk '{print $2}'); do
-  CLAIMED="$CLAIMED ${line%%;}"
-done
-ARGS=$(awk -F'"' '/^args:/{print $2}' "$CFG")
-for m in $(echo "$ARGS" | grep -oE 'host=[0-9a-f:.]+'); do
-  CLAIMED="$CLAIMED ${m#host=}"
-done
-CLAIMED=$(echo "$CLAIMED" | tr ' ' '\n' | grep -E '^[0-9a-f]{4}:' | sort -u)
+logger -t gpu-p2p-guard "VM $VMID pre-start"
 
-# Filter to configured P2P GPUs only (other devices = normal PVE path)
+# CLAIMED = hostpci* entries + raw args hosts.
+# NOTE: qm stores args lines UNQUOTED — an awk -F'"' style parse silently
+# yields nothing and the whole guard becomes vacuous (true story).
+CLAIMED=$( (grep -oE 'hostpci[0-9]+: [0-9a-f:.]+' "$CFG" | awk '{print $2}'; \
+            sed -n 's/^args: //p' "$CFG" | grep -oE 'host=[0-9a-f:.]+' | sed 's/host=//') \
+          | sort -u)
+
+# Filter to configured P2P GPUs (other passed devices = normal hypervisor path)
 P2P_CLAIMED=""
-ALL_V620=$(lspci -nn | grep -oE '^[0-9a-f:.]+ .*'"$GPU_REGEX" | awk '{print "0000:"$1}')
-for c in $CLAIMED; do
-  echo "$ALL_V620" | grep -qx "$c" && P2P_CLAIMED="$P2P_CLAIMED $c"
+ALL_GPU=$(lspci -nn | grep -oE '^[0-9a-f:.]+ .*'"$GPU_REGEX" | awk '{print "0000:"$1}')
+for c in $CLAIMED; do echo "$ALL_GPU" | grep -qx "$c" && P2P_CLAIMED="$P2P_CLAIMED $c"; done
+[ -n "$P2P_CLAIMED" ] || { logger -t gpu-p2p-guard "VM $VMID: no P2P GPUs claimed, pass"; exit 0; }
+
+# word-list containment. NOT `echo "$LIST" | grep -qx x` — that matches whole
+# lines and never matches a space-separated list (true story #2).
+in_set(){ local x; for x in $2; do [ "$x" = "$1" ] && return 0; done; return 1; }
+
+# Ownership: VM must claim ONLY GPUs from its declared set
+ownvar="OWNER_$VMID"; own="${!ownvar:-}"
+if [ -z "$own" ]; then
+  logger -t gpu-p2p-guard "VM $VMID claims GPUs but no OWNER_$VMID in /etc/gpu-p2p.conf — REFUSE"
+  exit 1
+fi
+eval "MINE=\${$own}"
+for c in $P2P_CLAIMED; do
+  in_set "$c" "$MINE" || { logger -t gpu-p2p-guard "VM $VMID claims $c NOT in its set $own — REFUSE"; exit 1; }
 done
-if [ -z "$P2P_CLAIMED" ]; then
-  logger -t gpu-p2p-guard "VM $VMID: no P2P GPUs claimed, pass-through OK"
-  exit 0
-fi
 
-# Guard 1: this VMID must be whitelisted for P2P GPUs
-ok=0; for v in $P2P_VMIDS; do [ "$v" = "$VMID" ] && ok=1; done
-if [ "$ok" = 0 ]; then
-  logger -t gpu-p2p-guard "VM $VMID claims P2P GPUs but is not in P2P_VMIDS — REFUSING"
-  echo "gpu-p2p-guard: $VMID not whitelisted for P2P GPUs" >&2; exit 1
-fi
-
-# Guard 2: exclusive claim — no other running VM may hold our GPUs
+# Cross-VM exclusion (set-aware): refuse only if a RUNNING VM's set OVERLAPS.
 for other in $P2P_VMIDS; do
   [ "$other" = "$VMID" ] && continue
-  state=$(qm status "$other" 2>/dev/null | awk '{print $2}')
-  if [ "$state" = "running" ]; then
-    logger -t gpu-p2p-guard "another P2P VM ($other) is running — REFUSING $VMID"
-    exit 1
-  fi
+  [ "$(qm status "$other" 2>/dev/null | awk '{print $2}')" = "running" ] || continue
+  ovar="OWNER_$other"; oset="${!ovar:-}"
+  [ -n "$oset" ] || continue
+  eval "OTHERS=\${$oset}"
+  for c in $P2P_CLAIMED; do
+    if in_set "$c" "$OTHERS"; then
+      logger -t gpu-p2p-guard "GPU $c held by RUNNING VM $other ($oset) — REFUSE $VMID"
+      exit 1
+    fi
+  done
 done
 
-# Guard 3: reset-method fail-closed + vfio bind
+# Safety: BAR0 assigned + reset-method fail-closed + vfio bind
 for g in $P2P_CLAIMED; do
   [ -e "/sys/bus/pci/devices/$g" ] || { logger -t gpu-p2p-guard "$g missing — REFUSE"; exit 1; }
+  r0=$(awk 'NR==1{print $1}' "/sys/bus/pci/devices/$g/resource" 2>/dev/null || echo 0x0)
+  [ "$r0" != "0x0" ] || { logger -t gpu-p2p-guard "$g BAR0 UNASSIGNED — REFUSE (bars-rescan)"; exit 1; }
   rst=$(cat "/sys/bus/pci/devices/$g/reset_available" 2>/dev/null || echo "")
   if [ -n "$rst" ]; then
     logger -t gpu-p2p-guard "$g reset_available=$rst violates safety contract — REFUSE (see docs/90-safety.md)"
@@ -76,8 +88,8 @@ for g in $P2P_CLAIMED; do
   fi
 done
 
-# Guard 4: re-clear ACS (idempotent; firmware re-latches at unpredictable events)
+# Re-clear ACS (idempotent; covers re-latch after any intervening PCI event)
 /usr/local/sbin/gpu-p2p-acs-clear.sh 2>&1 | logger -t gpu-p2p-acs || true
 
-logger -t gpu-p2p-guard "VM $VMID: P2P GPUs [$(echo $P2P_CLAIMED)] guard PASSED"
+logger -t gpu-p2p-guard "VM $VMID: set $own [$(echo $P2P_CLAIMED)] guard PASSED"
 exit 0

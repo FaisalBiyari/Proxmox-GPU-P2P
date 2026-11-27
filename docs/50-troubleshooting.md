@@ -24,6 +24,12 @@
 - **VM starts but GPU count < expected** → one device already claimed
   (other VM / host driver). Guard hook refuses this; check `qm status` for
   the other P2P VMID + host `lsmod`.
+- **Hook refuses a VM claiming GPUs it doesn't have in its config**
+  → check for a stale/ghost `hostpci*` block: the generated file under
+  /etc/pve may disagree with the API view after concurrent GUI/API edits
+  (`qm config` vs `grep -n hostpci /etc/pve/qemu-server/<vmid>.conf`).
+  Fix: delete the ghost lines by editing the file directly (writing /etc/pve
+  IS the API) and re-check both views agree.
 - **All fast but output garbage** (`wrong>0`) → identity table shifted a
   slot (bus numbering ≠ what ROM assumed — `lspci -t` the guest FIRST).
 - **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;

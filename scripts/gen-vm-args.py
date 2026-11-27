@@ -100,13 +100,16 @@ def main():
             B.append(e)
     span_end = E[-1]
     span_start = B[0]
-    # hole64: power-of-two size covering the whole span
-    need = span_end - span_start
+    # hole64: smallest power-of-two block, aligned on its own size, that
+    # CONTAINS the whole span (align-down can expose a tail beyond a plain
+    # roundup — Set-B class spans cross alignment boundaries).
     H = 1
-    while H < need:
+    while True:
+        aligned = span_start // H * H
+        if aligned + H >= span_end:
+            break
         H <<= 1
-    if span_start % H:
-        span_start = span_start // H * H  # align down; windows unaffected
+    span_start = aligned
 
     def hx(v): return f"0x{v:x}"
 
