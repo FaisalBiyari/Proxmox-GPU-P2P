@@ -30,8 +30,10 @@ r = int(os.environ["LOCAL_RANK"])
 torch.cuda.set_device(r)
 n = a.size_mib * 2**20 // 4
 t = torch.full((n,), 1.0, dtype=torch.float32, device=f"cuda:{r}")
-dist.all_reduce(t)                      # warmup incl. algo selection
+dist.all_reduce(t)
 torch.cuda.synchronize()
+# validate ONCE (allreduce is in-place: value == world_size after the first)
+sane = abs(t[0].item() - dist.get_world_size()) < 1e-3
 for _ in range(5):
     dist.all_reduce(t)
 torch.cuda.synchronize()
@@ -44,7 +46,6 @@ dt = (time.time() - t0) / it
 size = t.numel() * 4
 algobw = size / dt
 busbw = algobw * 2 * (dist.get_world_size() - 1) / dist.get_world_size()
-sane = abs(t[0].item() - dist.get_world_size()) < 1e-3
 if r == 0:
     print(f"allreduce {a.size_mib} MiB x {dist.get_world_size()} ranks: "
           f"{dt*1e3:.2f} ms  algobw={algobw/2**30:.2f} GiB/s  busbw={busbw/2**30:.2f} GiB/s"

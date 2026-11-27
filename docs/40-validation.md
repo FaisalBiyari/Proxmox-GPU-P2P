@@ -27,3 +27,8 @@
 ## If a rung fails
 → docs/50-troubleshooting.md (symptom table). Do not "benchmark anyway":
 every silent-fallback mode in this stack reports success while slower.
+
+## Operational note
+Run validation rungs 4–5 with the GPUs otherwise **idle**: a raw P2P harness
+started while a serving stack holds KFD can wedge in `D` state (observed).
+Stop the workload, validate, restart — validation is minutes.

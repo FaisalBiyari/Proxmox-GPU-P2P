@@ -31,8 +31,15 @@ __global__ void verifier(const unsigned* buf, size_t nwords, unsigned salt,
   size_t stride = (size_t)gridDim.x*blockDim.x;
   unsigned long long w=0;
   for(; i<nwords; i+=stride) if(buf[i] != PATTERN(i,salt)) w++;
-  if(w) { atomicAdd(wrong, w); }
-  if(i==0 && !w) { wrong[1] = stamp; } // B was alive & checked
+  __shared__ unsigned long long bw[256];
+  bw[threadIdx.x]=w; __syncthreads();
+  if(threadIdx.x==0){ for(int t=1;t<256;t++) bw[0]+=bw[t];
+                      if(bw[0]) atomicAdd(wrong, bw[0]); }
+  __syncthreads();
+  // NOTE: wrong[] must be zeroed before launch. Stamp = last clean block to
+  // retire; a later failing block overwrites it with 0 (any stamp==0 = fail).
+  if(threadIdx.x==0){ if(bw[0]==0) atomicExch(&wrong[1], stamp);
+                     else          atomicExch(&wrong[1], 0ULL); }
 }
 __global__ void filler(unsigned* buf, size_t nwords, unsigned v){
   size_t i = blockIdx.x*(size_t)blockDim.x + threadIdx.x;
@@ -54,7 +61,6 @@ int main(){
     double t0=now(); CK(hipMemcpyPeer(dst,b,src,a,SZ)); CK(hipSetDevice(b)); CK(hipDeviceSynchronize()); CK(hipSetDevice(a));
     double dt=now()-t0; double gib=(SZ/1073741824.0)/dt;
     // --- V-13a: SM direct stores through peer window (NCCL-style writes)
-    filler<<<256,256,0,0>>>((unsigned*)dst, NW, 0xDEADBEEFu); // needs B ctx? run via peer: do memset from B below instead
     CK(hipSetDevice(b)); filler<<<256,256>>>((unsigned*)dst, NW, 0xDEADBEEFu); CK(hipDeviceSynchronize());
     CK(hipSetDevice(a)); writer<<<256,256>>>((unsigned*)dst, NW, (unsigned)(a*16+b)); CK(hipDeviceSynchronize());
     CK(hipSetDevice(b)); CK(hipMemset(cnt,0,64));
