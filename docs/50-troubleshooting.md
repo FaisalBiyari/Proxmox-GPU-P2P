@@ -1,0 +1,30 @@
+# 50 · Troubleshooting — symptom → cause → fix
+
+- **Bandwidth ≈ 4.9–6 GiB/s (hairpin rate) but everything "works"**
+  → ACS re-latched (platform events do this silently). `setpci -s <bridge>
+  ECAP_ACS+06.w` on the chain; want `...1`. Rerun acs-clear. (Cost us a full
+  day chasing "QEMU regressions" that were this.)
+- **`via SHM/direct` in NCCL_DEBUG** → guest topology: GPUs not siblings
+  (virtual switch args missing) or wrong ROM (no `P2P` lines in
+  /tmp/p2p-sea.log). `lspci -t` in guest must show one common upstream.
+- **`-110` / "writing beyond doorbell aperture" / ring test failed**
+  → doorbell BAR unassigned (its slot fell outside the forced window).
+  Regenerate with gen-vm-args.py; check its window math for your strides.
+- **`PSP load kdb failed` / `psp reg (0x16080) wait timed out`**
+  → firmware inconsistent (inconsistent BAR/window maps) or out-of-band
+  config writes. Cold power-cycle; verify tables came from one generator run.
+- **Guest boots, kernel resources ≠ identity (relocated `0x38xx...`)**
+  → bridge windows don't cover identity range (ROM not applied? hole64 args
+  missing/wrong size). debugcon log is ground truth.
+- **`Can't add chassis slot, error -16`** on `qm start`
+  → pcie chassis number collision with PVE's own pci-bridge `chassis_nr`.
+  `scripts/chassis-check.sh <vmid>`; use chassis=41.. (generator default).
+- **`xio3130-upstream: not a valid device model name`** → it's
+  `x3130-upstream` (upstream port) + `xio3130-downstream`. Typo tax.
+- **VM starts but GPU count < expected** → one device already claimed
+  (other VM / host driver). Guard hook refuses this; check `qm status` for
+  the other P2P VMID + host `lsmod`.
+- **All fast but output garbage** (`wrong>0`) → identity table shifted a
+  slot (bus numbering ≠ what ROM assumed — `lspci -t` the guest FIRST).
+- **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;
+  cold cycle; if repeated, suspect physical (riser/cable), not software.

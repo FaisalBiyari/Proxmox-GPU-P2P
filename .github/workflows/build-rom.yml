@@ -1,0 +1,39 @@
+name: build-rom
+# Reproducibility proof: clean checkout of the pinned SeaBIOS commit,
+# apply our patch, build with the shipped p2p config. The resulting
+# out/bios.bin is the -bios ROM. Verified by a lab boot before each release.
+on:
+  push:
+    paths: [ "patches/**", ".github/workflows/**" ]
+  workflow_dispatch:
+
+jobs:
+  rom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: coreboot/seabios
+          ref: b52ca86e094d19b58e2304417787e96b940e39c6   # v1.17.0 == PVE 9's seabios
+          path: seabios
+      - uses: actions/checkout@v4
+        with:
+          path: p2p
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3 uuid-dev
+      - name: Apply identity patch
+        run: |
+          cd seabios
+          patch -p1 -N < ../p2p/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
+      - name: Build
+        run: |
+          cd seabios
+          cp ../p2p/patches/seabios/seabios-p2p.config .config
+          make -j$(nproc)
+          sha256sum out/bios.bin | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seabios-p2p
+          path: |
+            seabios/out/bios.bin
+            seabios/SHA256SUMS

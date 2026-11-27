@@ -1,0 +1,112 @@
+From: Proxmox-GPU-P2P <lab@localhost>
+Subject: [PATCH] pciinit: P2P identity BAR placement + bridge window forcing
+
+Place device-memory BARs at their host-physical addresses so PCIe switches
+route GPU-to-GPU TLPs locally (switch-local P2P through VFIO), and program
+parent-bridge prefetch windows to keep firmware and kernel views consistent.
+Doorbell BARs (CPU MMIO only) are parked at any in-window slot - identity is
+required only for BARs that carry peer traffic.
+
+Tables are machine-specific; use scripts/gen-vm-args.py to generate them with
+matching QEMU arguments. Base: SeaBIOS upstream b52ca86e (v1.17.0), which is
+also the SeaBIOS commit shipped by Proxmox VE 9's qemu package.
+---
+--- a/src/fw/pciinit.c
++++ b/src/fw/pciinit.c
+@@ -1063,6 +1063,58 @@
+ #define PCI_MEMORY_SHIFT        16
+ #define PCI_PREF_MEMORY_SHIFT   16
+ 
++
++/* ==== P2P identity placement (Proxmox-GPU-P2P, LGPL-3.0) ==================
++ * Peer-to-peer TLPs are routed by destination address. For a PCIe switch to
++ * forward GPU->GPU traffic between its own downstream ports (instead of
++ * hairpinning up the uplink to the root port), the address the guest driver
++ * uses for the peer MUST equal the peer's HOST-PHYSICAL BAR address.
++ *
++ * This patch makes firmware place listed BARs at fixed guest addresses
++ * (identity for device-memory BARs; anywhere-in-window for doorbells, which
++ * are CPU MMIO remapped by the IOMMU and need no identity), and programs the
++ * parent bridges' prefetch windows to cover them consistently.
++ *
++ * The tables are MACHINE-SPECIFIC. Generate them together with matching QEMU
++ * args using scripts/gen-vm-args.py (reads host sysfs; no hand-copied hex).
++ * Example table below = reference lab: 4x AMD V620 (32 GiB BAR0) on a PLX
++ * switch, presented to the guest under a QEMU x3130 virtual switch
++ * (upstream port sec=1, downstream ports sec=2..5, GPUs on buses 2..5).
++ * ========================================================================== */
++#define P2P_N(a) (sizeof(a) / sizeof((a)[0]))
++
++struct p2p_bar_id { u8 bus; u8 bar; u64 addr; };
++static const struct p2p_bar_id p2p_bar_ids[] = {
++    { 2, 0, 0xc0000000000ULL },   /* GPU0 BAR0 identity (host: 26:00.0) */
++    { 2, 2, 0xc0800000000ULL },   /* GPU0 doorbell (in-window slot)     */
++    { 3, 0, 0xc1000000000ULL },   /* GPU1 (host 29:00.0) */
++    { 3, 2, 0xc0c00000000ULL },
++    { 4, 0, 0xc1800000000ULL },   /* GPU2 (host 2c:00.0) */
++    { 4, 2, 0xc2000000000ULL },
++    { 5, 0, 0xc2800000000ULL },   /* GPU3 (host 2f:00.0) */
++    { 5, 2, 0xc3000000000ULL },
++};
++
++struct p2p_window { u8 sec_bus; u64 lo, hi; };   /* hi inclusive */
++static const struct p2p_window p2p_windows[] = {
++    { 1, 0xc0000000000ULL, 0xc3fffffffffULL },   /* switch upstream: full span */
++    { 2, 0xc0000000000ULL, 0xc0bffffffffULL },
++    { 3, 0xc0c00000000ULL, 0xc17ffffffffULL },
++    { 4, 0xc1800000000ULL, 0xc27ffffffffULL },
++    { 5, 0xc2800000000ULL, 0xc33ffffffffULL },
++};
++
++static u64 p2p_identity_addr(struct pci_device *dev, int bar)
++{
++    unsigned int i;
++    if ((dev->bdf & 0xff) != 0)
++        return 0;
++    for (i = 0; i < P2P_N(p2p_bar_ids); i++)
++        if (p2p_bar_ids[i].bus == (dev->bdf >> 8) && p2p_bar_ids[i].bar == bar)
++            return p2p_bar_ids[i].addr;
++    return 0;
++}
++
+ static void
+ pci_region_map_one_entry(struct pci_region_entry *entry, u64 addr)
+ {
+@@ -1072,6 +1124,12 @@
+                 entry->dev,
+                 entry->bar, addr, entry->size, region_type_name[entry->type]);
+ 
++        u64 p2p = p2p_identity_addr(entry->dev, entry->bar);
++        if (p2p) {
++            dprintf(1, "PCI: P2P identity bdf=%pP bar %d %08llx -> %08llx\n",
++                    entry->dev, entry->bar, addr, p2p);
++            addr = p2p;
++        }
+         pci_set_io_region_addr(entry->dev, entry->bar, addr, entry->is64);
+         return;
+     }
+@@ -1087,6 +1145,24 @@
+     if (entry->type == PCI_REGION_TYPE_MEM) {
+         pci_config_writew(bdf, PCI_MEMORY_BASE, addr >> PCI_MEMORY_SHIFT);
+         pci_config_writew(bdf, PCI_MEMORY_LIMIT, limit >> PCI_MEMORY_SHIFT);
++    }
++    if (entry->type == PCI_REGION_TYPE_PREFMEM && entry->bar < 0) {
++        u8 sec = pci_config_readb(bdf, PCI_SECONDARY_BUS);
++        unsigned int w;
++        for (w = 0; w < P2P_N(p2p_windows); w++) {
++            if (p2p_windows[w].sec_bus != sec)
++                continue;
++            u64 lo = p2p_windows[w].lo, hi = p2p_windows[w].hi;
++            dprintf(1, "PCI: P2P bridge sec=%u window %08llx-%08llx\n",
++                    sec, lo, hi);
++            pci_config_writew(bdf, PCI_PREF_MEMORY_BASE,
++                              (u32)lo >> PCI_PREF_MEMORY_SHIFT);
++            pci_config_writew(bdf, PCI_PREF_MEMORY_LIMIT,
++                              (u32)hi >> PCI_PREF_MEMORY_SHIFT);
++            pci_config_writel(bdf, PCI_PREF_BASE_UPPER32, lo >> 32);
++            pci_config_writel(bdf, PCI_PREF_LIMIT_UPPER32, hi >> 32);
++            return;
++        }
+     }
+     if (entry->type == PCI_REGION_TYPE_PREFMEM) {
+         pci_config_writew(bdf, PCI_PREF_MEMORY_BASE, addr >> PCI_PREF_MEMORY_SHIFT);

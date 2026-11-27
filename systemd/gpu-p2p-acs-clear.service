@@ -1,0 +1,17 @@
+[Unit]
+Description=Clear ACS redirect bits for VFIO P2P (gpu-p2p)
+DefaultDependencies=no
+After=local-fs.target
+# CRITICAL ORDERING: any unit that remove+rescans the PCI tree (e.g.
+# gpu-p2p-bars-rescan.service, or vendor rebar units) RE-CREATES bridges with
+# firmware-default ACS. We must run AFTER them, BEFORE guests start.
+After=gpu-p2p-bars-rescan.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gpu-p2p-acs-clear.sh
+
+[Install]
+WantedBy=multi-user.target

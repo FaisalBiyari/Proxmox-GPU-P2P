@@ -1,0 +1,80 @@
+# Proxmox-GPU-P2P
+
+**Switch-local GPU peer-to-peer inside Proxmox VMs — 2× the ceiling, proven.**
+
+Vanilla VFIO passthrough caps guest GPU↔GPU bandwidth at the PCIe uplink
+(hairpinning every peer TLP up to the CPU's IOMMU and back). This repo makes
+traffic route *locally inside the PCIe switch instead* — with a **stock host
+kernel**, patched firmware, and a virtual switch topology the guest drivers
+can believe.
+
+## What you get
+
+| Result (reference lab, 4× AMD V620 on a PLX switch) | |
+|---|---|
+| Raw P2P, all 12 directions | **10.1–11.6 GiB/s** (was 4.9) |
+| Destination-verified SM copy | **0 mismatches / 4 M words per pair** |
+| RCCL allreduce busbw (TP4) | **11.44 GiB/s** (`via P2P/IPC`, was 1.31 SHM) |
+| vLLM 27B fp16 TP4 decode | **47.2 t/s @1K · 41.6 t/s @240K** |
+| Reference bare-metal | 12.23 GiB/s → in-VM now ≈ 96 % |
+
+> 11.44 GiB/s exceeds the x8-Gen3 uplink wire speed (~6.7): the traffic
+> *cannot* have hairpinned. That's the proof this works.
+
+## How (one paragraph)
+
+SeaBIOS is patched to place the GPUs' device-memory BARs at their
+**host-physical addresses** (identity), so guest peer pointers survive VT-d
+translation as addresses the *switch* can route locally. Parent bridge
+windows are forced to match, and the kernel inherits the layout instead of
+relocating it. Doorbell BARs need no identity (CPU MMIO is IOMMU-remapped),
+which frees the window algebra for 4-GPU support. Finally the GPUs are
+presented under a QEMU `x3130` **virtual switch** — without sibling topology,
+RCCL computes `isAllDirectP2p=0` and silently falls back to host-staged SHM
+at 1/9 the bandwidth. Nothing about this needs a custom kernel.
+
+## ⚠️ Before you touch anything
+
+Read **[docs/90-safety.md](docs/90-safety.md)**. This project manipulates
+config space and firmware placement. Done wrong (raw `setpci` on a *live*
+GPU, secondary bus resets, inconsistent BAR/window maps) it can wedge GPU
+firmware until a **cold power-cycle** — and on some boards wedge the boot.
+The scripts here are deliberately constrained; don't freelance.
+
+## Quickstart
+
+1. **Preflight** (host): GPUs' BAR0 assigned & equal strides; IOMMU on;
+   `dmesg` healthy — `docs/30-vm-config.md`
+2. **Generate your map** (host):
+   `scripts/gen-vm-args.py --gpus <bdfs> --vmid <id>`
+   → prints SeaBIOS tables + QEMU args. *Never hand-copy addresses.*
+3. **Build the ROM**: `docs/20-build-rom.md` (or CI artifact, sha256-pinned)
+   — with your tables pasted into the patch
+4. **Persist host bits**: `scripts/acs-clear.sh` + `systemd/` units
+   (ordering against *any* PCI rescan unit — the trap that cost us days)
+5. **Configure the VM**: args from step 2, `hooks/vm-guard.sh` registered
+6. **Boot & verify** (guest): `scripts/verify-identity.sh <bus:addr …>` → PASS
+7. **Prove it**: build `scripts/peer3.cu` (`hipcc`) → all pairs high &
+   `wrong=0`; run `scripts/rccl-check.py` → `via P2P/IPC`
+
+## Hardware matrix
+
+| Platform | Status |
+|---|---|
+| Mac Pro 2019 · 4× V620 (PLX PEX8780/96 chain) · PVE 9, kernel 6.17.13-21-pve | ✅ proven (numbers above) |
+| Any PCIe switch + large-BAR AMD GPUs, same topology | 🔜 mechanism general — we want your report |
+| NVIDIA GPUs / Intel VMD / AMD XGMI boxes | ❓ untested; identity math is the same, doorbell BAR maps differ |
+| Guests booted via OVMF/UEFI | ❓ patch is SeaBIOS; OVMF port would need the same BAR placement |
+
+## Layout
+
+- `patches/seabios/` — the identity patch (LGPL-3.0) + the exact build config
+- `scripts/` — generator (MIT — the real product), ACS clear, verify, peer3.cu, rccl-check
+- `systemd/` + `hooks/` — persistence with the rescan-ordering fix
+- `examples/` — vLLM serve template (plain-RCCL default; atomic caveats inside)
+- `docs/` — theory, build, config, validation, troubleshooting, safety
+
+## License
+
+Scripts/docs: MIT. `patches/seabios/`: LGPL-3.0-only (SeaBIOS derivative).
+SPDX notes in each header. No warranty — see safety doc.

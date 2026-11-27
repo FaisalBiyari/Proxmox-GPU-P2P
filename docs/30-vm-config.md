@@ -1,0 +1,47 @@
+# 30 · VM & host configuration
+
+## Prereqs (host)
+- IOMMU on (`amd_iommu=on iommu=pt`; verify `dmesg | -i AMD-Vi` / `DMAR`).
+- GPUs' BAR0 **assigned and equal** (`cat /sys/bus/pci/devices/*/resource`
+  line 1 for each; none may be `0x0`).
+- **Firmware BAR quirk**: some platforms (our Mac Pro 2019) leave the switch
+  chain's BARs unassigned at cold boot. `gpu-p2p-bars-rescan.sh` (+ its unit)
+  remove+rescans the root port until the kernel assigns them.
+- ⚠️ Any PCI rescan RE-INITIALIZES bridges with firmware-default ACS → your
+  ACS-clear unit must be ordered `After=` the rescan unit
+  (`systemd/gpu-p2p-acs-clear.service` documents exactly this line; omitting
+  it cost us days of "why is bandwidth 4.9 again").
+- Kernel: stock distro/PVE kernels are fine — **no custom kernel needed**.
+
+## Generate your config (the only sanctioned way to get numbers)
+```
+scripts/gen-vm-args.py --gpus 0000:26:00.0,... --vmid 1003
+```
+Outputs: ROM tables (→ 20-build), `args:` line, preflight checklist.
+The generator solves the window algebra (identity containment + doorbell
+slots + disjointness) and refuses unsolvable layouts instead of booting a
+broken one.
+
+## VM args (what the generator emits, and why each piece)
+- `-bios .../seabios-p2p.bin` — your identity ROM
+- `-global q35-pcihost.pci-hole64-start/-size` — reserve the 64-bit MMIO
+  window so SeaBIOS/the kernel treat your identity span as *their* hole;
+  values come from the generator (must cover all windows, power-of-2).
+- `-device x3130-upstream` + `xio3130-downstream` ×N + `vfio-pci,bus=dspN` —
+  the virtual switch (theory: docs/10; chassis trap: scripts/chassis-check.sh)
+- `rombar=0` on each vfio device — VBIOS ROM BAR is noise for compute
+- `-debugcon file:/tmp/p2p-sea.log -global isa-debugcon.iobase=0x402` —
+  ROM decision log; the cheapest verification you will ever get.
+
+## Guest
+- Linux with amdgpu; `scripts/verify-identity.sh` must PASS before anything.
+- For RCCL/vLLM: ROCm stack as usual; no special env beyond
+  `NCCL_P2P_DISABLE=0` (default).
+
+## What NOT to do
+- Don't hand-edit addresses from forum posts / another machine's sysfs — the
+  generator or nothing. (Digit-count mistakes are the #1 killer in this
+  space; our own campaign tripped on a missing zero twice.)
+- Don't chase `AtomicOpsCap` through the emulated switch (it isn't modeled);
+  run plain RCCL. Custom all-reduce add-ons that assume SM atomics to peer
+  memory may not route — docs/50 has the symptom.

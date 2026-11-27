@@ -1,0 +1,14 @@
+[Unit]
+Description=Force BAR assignment under root port that firmware skips (gpu-p2p)
+Documentation=docs/30-vm-config.md#firmware-bar-quirk
+DefaultDependencies=no
+After=local-fs.target
+Before=gpu-p2p-acs-clear.service pve-guests.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gpu-p2p-bars-rescan.sh
+
+[Install]
+WantedBy=multi-user.target
