@@ -1,5 +1,9 @@
 # 90 · SAFETY — read first, reread before experimenting
 
+The shipped default configuration is inert. Follow
+[34-configuration.md](34-configuration.md) before enabling anything.
+The reference lab addresses and ROM are not portable defaults.
+
 ## Hard rules (each one learned the expensive way)
 1. **NEVER write config space of a live, driver-bound (esp. vfio-bound) GPU**
    from the host with raw `setpci`. On AMD datacenter GPUs this can wedge the

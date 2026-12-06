@@ -45,6 +45,12 @@ Read [docs/36-acs-policy.md](docs/36-acs-policy.md) before enabling ACS.
 
 ## Quickstart
 
+Start with the inert [configuration template](etc/gpu-p2p.conf) and
+[configuration/migration guide](docs/34-configuration.md). All hardware
+changes require explicit host-specific authorization. The historical lab
+inventory is separate in `examples/reference-lab.conf`; never install it
+unchanged or copy its addresses onto another host.
+
 1. **Preflight** (host): GPUs' BAR0 assigned & equal strides; IOMMU on;
    `dmesg` healthy — `docs/30-vm-config.md`. If firmware leaves BARs
    unassigned, use the explicitly opt-in [BAR recovery procedure](docs/37-bar-recovery.md)
@@ -53,7 +59,8 @@ Read [docs/36-acs-policy.md](docs/36-acs-policy.md) before enabling ACS.
    `scripts/gen-vm-args.py --gpus <bdfs> --vmid <id>`
    → prints SeaBIOS tables + QEMU args. *Never hand-copy addresses.*
 3. **Build the ROM**: `docs/20-build-rom.md` (or CI artifact, sha256-pinned)
-   — with your tables pasted into the patch
+   — with your tables pasted into the patch; a reference ROM is not a
+   universal image and must not be booted on unverified hardware
 4. **Configure ACS**: follow [docs/36-acs-policy.md](docs/36-acs-policy.md)
    for explicit bridge approval, dry-run, apply and restoration. Enable the
    boot unit only after qualification; order it after PCI rescans.

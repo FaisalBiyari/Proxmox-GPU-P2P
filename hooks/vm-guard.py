@@ -68,8 +68,8 @@ def read_config(text):
         require(m is not None, f"invalid configuration at line {number}")
         name, raw = m.groups()
         require(name not in data, f"duplicate configuration key {name}")
-        # This file is also sourced by the legacy host helpers. Require a
-        # literal shell-compatible subset (no expansions or shell operators).
+        # Require a literal shell-compatible subset; no expansions or
+        # shell operators. No repository host helper sources this file.
         require(not any(c in raw for c in ("$", "\x60", "\\", ";", "<", ">", "&")),
                 f"non-literal configuration value for {name}")
         tokens = shlex.split(raw, comments=True, posix=True)
@@ -112,6 +112,111 @@ def ownership(data):
     require(set(owners) == gpus, "GPU sets must partition GPUS exactly")
     require(not gpus or bool(data["GPU_REGEX"]), "GPU_REGEX must not be empty")
     return owners, slots, re.compile(data["GPU_REGEX"], re.I)
+
+
+def enabled(data):
+    return data.get("P2P_ENABLED", "NO") == "YES"
+
+
+def validate_config(data):
+    """Common offline schema and ownership validation for all host entrypoints."""
+    scalar = {"P2P_ENABLED", "GPUS", "GPU_REGEX", "P2P_VMIDS", "BAR0_SIZE_STR",
+              "ACS_TRUSTED_SINGLE_OWNER", "BAR_RESCAN_ENABLED", "BAR0_ROOTPORT"}
+    prefixes = ("ACS_BRIDGES_", "BAR_RESCAN_PORT_", "BAR_RESCAN_DEVICES_",
+                "BAR_RESCAN_EXPECTED_")
+    for key in data:
+        require(key in scalar or re.fullmatch(r"SET_[A-Z0-9_]+", key)
+                or re.fullmatch(r"OWNER_[1-9][0-9]{2,8}", key)
+                or any(key.startswith(p) and re.fullmatch(r"SET_[A-Z0-9_]+", key[len(p):])
+                       for p in prefixes), f"unknown configuration key {key}")
+    for key in ("P2P_ENABLED", "ACS_TRUSTED_SINGLE_OWNER", "BAR_RESCAN_ENABLED"):
+        require(data.get(key, "NO") in ("YES", "NO"), f"{key}: expected YES or NO")
+    require(not data.get("BAR0_ROOTPORT"),
+            "legacy BAR0_ROOTPORT no longer authorizes recovery; migrate to per-set manifests")
+    owners, slots, pattern = ownership(data)
+    for key in ("GPUS", *(k for k in data if k.startswith("SET_"))):
+        for bdf in data[key].split():
+            require(bdf == normalize_bdf(bdf, True), f"{key}: use full lowercase PCI BDFs")
+    names = {data["OWNER_" + vm] for vm in owners.values()}
+    for key, value in data.items():
+        for prefix in prefixes:
+            if not key.startswith(prefix):
+                continue
+            require(key[len(prefix):] in names, f"{key}: no corresponding owned GPU set")
+            if prefix == "BAR_RESCAN_EXPECTED_":
+                for item in value.split():
+                    bdf, sep, base = item.partition("=")
+                    require(sep and bdf == normalize_bdf(bdf, True)
+                            and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", base),
+                            f"{key}: use full BDF=0xBAR0 entries")
+                continue
+            for bdf in value.split():
+                require(bdf == normalize_bdf(bdf, True), f"{key}: use full lowercase PCI BDFs")
+            require(len(value.split()) == len(set(value.split())), f"{key}: duplicate BDF")
+            if prefix == "BAR_RESCAN_PORT_":
+                require(len(value.split()) <= 1, f"{key}: expected one bridge BDF")
+    size = data.get("BAR0_SIZE_STR", "")
+    if size:
+        m = re.fullmatch(r"([1-9][0-9]*)([KMGTP])", size)
+        require(m is not None, "BAR0_SIZE_STR: expected a binary size, e.g. 32G")
+        length = int(m[1]) << (10 * ("KMGTP".index(m[2]) + 1))
+        require(length < 2**64 and length & (length - 1) == 0,
+                "BAR0_SIZE_STR: must be a power of two")
+    approved, manifests, ranges = set(), set(), []
+    configured_recovery = 0
+    for name in sorted(names):
+        gpus = gpu_list(data[name])
+        owner = owners[next(iter(gpus))]
+        allow = set(data.get("ACS_BRIDGES_" + name, "").split())
+        require(not (approved & allow), f"{name}: overlapping ACS bridge allowlists")
+        require(not any(slot_of(b) in slots for b in allow),
+                f"{name}: GPU slots cannot be approved as ACS bridges")
+        approved.update(allow)
+        port = data.get("BAR_RESCAN_PORT_" + name, "")
+        manifest = set(data.get("BAR_RESCAN_DEVICES_" + name, "").split())
+        expected = data.get("BAR_RESCAN_EXPECTED_" + name, "").split()
+        if not (port or manifest or expected):
+            continue
+        # Partial draft values are allowed only while recovery is disabled.
+        if data.get("BAR_RESCAN_ENABLED", "NO") == "YES":
+            require(port and manifest and expected and size,
+                    f"{name}: incomplete enabled BAR recovery settings")
+        if port:
+            require(slot_of(port) not in slots, f"{name}: recovery target cannot be a GPU slot")
+        if manifest:
+            require(not manifests & manifest, f"{name}: overlapping recovery manifests")
+            manifests.update(manifest)
+            require(not any(slot_of(b) in slots and slots[slot_of(b)] != owner
+                            for b in manifest), f"{name}: manifest contains another owner's GPU slot")
+            if port:
+                require(port in manifest, f"{name}: manifest omits recovery bridge")
+            require(gpus <= manifest, f"{name}: manifest omits owner GPUs")
+        if expected:
+            require(bool(size), f"{name}: expected BAR map requires BAR0_SIZE_STR")
+            seen = set()
+            for entry in expected:
+                bdf, base = entry.split("=", 1)
+                start = int(base, 16)
+                require(bdf in gpus and bdf not in seen, f"{name}: foreign/duplicate BAR entry")
+                require(start > 0 and start % length == 0 and start + length <= 2**64,
+                        f"{name}: unaligned/invalid expected BAR address")
+                seen.add(bdf)
+                ranges.append((start, start + length))
+            require(seen == gpus, f"{name}: BAR map must cover all owner GPUs")
+        if port and manifest and expected:
+            configured_recovery += 1
+    ordered = sorted(ranges)
+    require(all(end <= next_start for (_, end), (next_start, _) in zip(ordered, ordered[1:])),
+            "expected BAR maps overlap")
+    if data.get("BAR_RESCAN_ENABLED", "NO") == "YES":
+        require(configured_recovery > 0, "BAR recovery enabled without a complete target")
+    if not owners:
+        require(not enabled(data) and data.get("ACS_TRUSTED_SINGLE_OWNER", "NO") == "NO"
+                and data.get("BAR_RESCAN_ENABLED", "NO") == "NO",
+                "empty GPU registry cannot authorize P2P, ACS or PCI recovery")
+        require(not data["GPU_REGEX"] and not size,
+                "empty GPU registry must not specify hardware IDs or BAR sizes")
+    return owners, slots, pattern
 
 
 def hostpci_refs(value):
@@ -327,7 +432,7 @@ def boot_id():
 
 def rescan_fingerprint(data):
     relevant = {k: v for k, v in data.items()
-                if k in ("GPUS", "GPU_REGEX", "P2P_VMIDS", "BAR0_SIZE_STR")
+                if k in ("GPUS", "GPU_REGEX", "P2P_VMIDS", "BAR0_SIZE_STR", "P2P_ENABLED")
                 or k.startswith(("BAR_RESCAN_", "OWNER_", "SET_"))}
     return hashlib.sha256(json.dumps(relevant, sort_keys=True,
                                     separators=(",", ":")).encode()).hexdigest()
@@ -394,8 +499,14 @@ def require_rescan_ready(data, pci=PCI, state=RESCAN_STATE):
 
 
 def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC, runner=run):
-    owners, slots, pattern = ownership(data)
+    owners, slots, pattern = validate_config(data)
     current, pending = vm_refs(vmid, runner)
+    if not owners:
+        # An accidentally attached hook on a PCI-passthrough VM must not
+        # interpret a missing ownership registry as a successful P2P check.
+        require(not (current | pending), "empty GPU registry; refusing guarded PCI passthrough")
+        print(f"gpu-p2p-guard: VM {vmid}: no configured P2P or PCI claims; no changes")
+        return
     validate_claims(vmid, current | pending, slots)
     # Pending changes may be applied by Proxmox after pre-start. Do not
     # proceed if the protected device assignment differs between views.
@@ -408,6 +519,9 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
         require(vmid not in owners.values(), f"registered VM {vmid} claims no managed GPU")
         print(f"gpu-p2p-guard: VM {vmid} has no managed GPUs; no changes")
         return
+    require(enabled(data), "P2P_ENABLED=YES required for managed GPU startup")
+    require(data.get("ACS_TRUSTED_SINGLE_OWNER") == "YES",
+            "explicit ACS isolation risk acceptance required for managed GPU startup")
     require_rescan_ready(data, pci)
     claimed = current_functions & set(owners)
     require(bool(claimed), "managed auxiliary PCI function claimed without its configured GPU")
@@ -464,6 +578,14 @@ def host_lock(path=LOCK, timeout=60):
 
 
 def main(argv):
+    if len(argv) == 2 and argv[0] == "--validate-config":
+        with os.fdopen(secure_open(Path(argv[1]), os.O_RDONLY)) as f:
+            data = read_config(f.read())
+        owners, _, _ = validate_config(data)
+        print(f"Configuration schema/ownership valid: {len(owners)} GPU(s), "
+              f"{len(set(owners.values()))} owner(s), P2P_ENABLED={data.get('P2P_ENABLED', 'NO')}")
+        print("This is an offline schema check, not a hardware or activation qualification.")
+        return 0
     require(len(argv) == 2 and VMID.fullmatch(argv[0]), "expected valid VMID and hook phase")
     if argv[1] != "pre-start":
         return 0

@@ -74,6 +74,8 @@ Boot VGA, active SR-IOV, foreign IOMMU group members and unexpected bridge
 drivers are refused.
 
 When the reviewed config is complete, change BAR_RESCAN_ENABLED to YES.
+Dry-run may be performed before master activation, but apply/check require
+P2P_ENABLED=YES; see [34-configuration.md](34-configuration.md).
 If ACS was previously applied, restore the recorded ACS state before
 removing any PCI devices; the recovery tool refuses a nonempty ACS journal.
 Keep affected VMs stopped and prevent concurrent starts throughout.

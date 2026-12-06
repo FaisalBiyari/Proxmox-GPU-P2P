@@ -1,6 +1,8 @@
 # 30 · VM & host configuration
 
 ## Prereqs (host)
+- Start with the inert template and [34-configuration.md](34-configuration.md).
+  Review and populate the actual host configuration, not the lab addresses.
 - IOMMU on (`amd_iommu=on iommu=pt`; verify `dmesg | grep -Ei 'AMD-Vi|DMAR'`).
 - GPUs' BAR0 **assigned and equal** (`cat /sys/bus/pci/devices/*/resource`
   line 1 for each; none may be `0x0`).

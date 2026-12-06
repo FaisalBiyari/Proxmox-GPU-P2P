@@ -7,7 +7,8 @@ The guard does not require other correctly assigned VMs to be stopped.
 
 ## Configuration and migration
 
-Use a root-owned regular /etc/gpu-p2p.conf (mode 0600 or 0644, not writable
+Follow [34-configuration.md](34-configuration.md) for explicit master
+authorization, offline validation and migration. Use a root-owned regular /etc/gpu-p2p.conf (mode 0600 or 0644, not writable
 by group/others). The guard reads literal shell-compatible assignments; it
 does not execute or expand shell expressions. GPUS must be the exact union
 of non-overlapping SET_* lists. Each set must have one OWNER_<VMID>, and
@@ -15,7 +16,8 @@ P2P_VMIDS must list exactly those owners. Use full domain:bus:slot.function
 addresses for configuration. GPU_REGEX is matched against the sysfs
 vendor:device ID for each configured GPU that is being started.
 
-The existing two-set lab example keeps its same GPU addresses and owners.
+The historical two-set lab inventory is preserved in examples/reference-lab.conf;
+the shipped default is empty.
 Separate PCI functions in the same slot may not be assigned to different
 VMs. The current guard accepts explicit native hostpci BDF lists (including
 short addresses, semicolon lists and all-functions slots), and raw QEMU

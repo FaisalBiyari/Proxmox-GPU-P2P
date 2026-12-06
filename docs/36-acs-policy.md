@@ -13,6 +13,11 @@ certification.
 
 ## Install and configure
 
+Start with [34-configuration.md](34-configuration.md). Read-only discovery and
+dry-run can be used before master authorization. ACS application and policy
+check require P2P_ENABLED=YES and explicit ACS risk acceptance. Restoration
+does not require either flag to be YES.
+
 Stop affected VMs and workloads, prevent concurrent VM starts and PCI
 hotplug/rescans, and arrange console access. Install the companion VM guard
 per [35-vm-guard.md](35-vm-guard.md) and then, as root:

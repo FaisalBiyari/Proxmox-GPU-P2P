@@ -392,16 +392,19 @@ def main(argv=None):
     with guard.host_lock(), acs.locked_state():
         with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
             data = guard.read_config(f.read())
+        owners, _, pattern = guard.validate_config(data)
         if args.discover:
             require(BDF.fullmatch(args.port), "invalid bridge BDF")
             discover(acs.Topology(), args.port)
             return
         guard.require_no_rescan_failure(STATE)
-        owners, _, pattern = guard.ownership(data)
         jobs = targets(data, owners)
         if not jobs:
+            require(not args.check, "BAR recovery disabled; nothing to qualify")
             print("BAR rescan disabled; no PCI changes")
             return
+        if not args.dry_run:
+            require(guard.enabled(data), "P2P_ENABLED=YES required for BAR recovery application/check")
         recover(acs.Topology, jobs, pattern, acs, data, guard,
                 mode="check" if args.check else "dry-run" if args.dry_run else "apply")
 

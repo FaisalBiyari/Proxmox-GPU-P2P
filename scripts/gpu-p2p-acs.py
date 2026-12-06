@@ -403,15 +403,22 @@ def main(argv=None):
     guard = load_guard()
     with os.fdopen(safe_fd(CONF, os.O_RDONLY), "r") as f:
         data = guard.read_config(f.read())
-    owners, slots, pattern = guard.ownership(data)
+    owners, slots, pattern = guard.validate_config(data)
     requested = set(owners) if args.from_conf else addresses(args.gpus.replace(",", " "))
     sets = select_sets(owners, requested)
-    if not sets:
-        require(args.from_conf and not owners, "no configured GPU set selected")
-        print("ACS: no configured GPU sets")
-        return
     mode = "restore" if args.restore else "check" if args.check else "dry-run" if args.dry_run else "apply"
-    if not args.discover and mode != "restore":
+    if not sets:
+        require(args.from_conf and not owners and mode == "apply" and not args.discover,
+                "no configured GPU set selected; nothing to qualify or restore")
+        # An empty config is inert, not permission to forget a prior mutation.
+        with locked_state():
+            guard.require_no_rescan_failure(STATE)
+            require(not Journal(STATE, guard.boot_id()).records,
+                    "empty registry with outstanding ACS journal; restore using the original config")
+        print("ACS: unconfigured; no PCI changes")
+        return
+    if not args.discover and mode in ("apply", "check"):
+        require(guard.enabled(data), "P2P_ENABLED=YES required for ACS application/check")
         require(data.get("ACS_TRUSTED_SINGLE_OWNER") == "YES",
                 "explicit acceptance of ACS isolation risk required")
     with locked_state():
@@ -429,6 +436,9 @@ def main(argv=None):
         if args.discover:
             return
         journal = Journal(STATE, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        require(all(isinstance(rec, dict) and rec.get("owner") in set(owners.values())
+                    for rec in journal.records.values()),
+                "ACS journal contains an owner absent from the registry; restore original config")
         require({b for b, rec in journal.records.items() if rec.get("owner") in sets}
                 <= set(approved), "recorded bridge no longer approved; stop for recovery")
         if mode in ("apply", "restore"):

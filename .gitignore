@@ -2,3 +2,13 @@ __pycache__/
 *.pyc
 *.o
 out/
+
+# Local deployment files and runtime recovery records
+*.local.conf
+*.conf.local
+*.conf.bak
+acs-state.json
+rescan-ready.json
+rescan-recovery.json
+__pycache__/
+*.pyc
