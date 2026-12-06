@@ -51,6 +51,7 @@ configuration. From the repository root, as root, install:
 install -d -m 0755 /var/lib/vz/snippets
 install -o root -g root -m 0755 hooks/vm-guard.py /usr/local/sbin/gpu-p2p-vm-guard.py
 install -o root -g root -m 0755 hooks/vm-guard.sh /var/lib/vz/snippets/vm-guard.sh
+install -o root -g root -m 0755 scripts/gpu-p2p-acs.py /usr/local/sbin/gpu-p2p-acs.py
 install -o root -g root -m 0755 scripts/acs-clear.sh /usr/local/sbin/acs-clear.sh
 qm set <VMID> --hookscript local:snippets/vm-guard.sh
 ```
@@ -58,7 +59,8 @@ qm set <VMID> --hookscript local:snippets/vm-guard.sh
 Replace <VMID> with the configured ID; repeat for every managed VM. The storage
 must allow snippets; adapt the path/volume ID to the actual snippets storage.
 The commands assume Python 3.9+ (as available on the supported PVE platform),
-and that /etc/gpu-p2p.conf is already installed and reviewed. Install both hook
+and that /etc/gpu-p2p.conf is installed and reviewed, including explicit ACS
+approval per [36-acs-policy.md](36-acs-policy.md). Install both hook
 files together. Do not manually invoke pre-start on a running VM.
 
 ## Behavior and boundaries
@@ -70,9 +72,10 @@ separate sets from running concurrently. Current and pending configuration
 claims are checked for all local VMs, and live QEMU command lines are inspected
 for devices retained after configuration edits. Failure to read the inventory,
 status or a running process is a refusal. The ACS helper receives only this
-VM's claimed configured GPUs, not the whole fleet; a shared upstream bridge
-between configured sets is conservatively refused with the current helper.
-ACS register readback/allowlisting and rescan safety are separate work.
+VM's claimed GPUs, selecting its entire owner set rather than the whole
+fleet. Shared upstream bridges remain refused. ACS approval, readback and
+restoration are documented in [36-acs-policy.md](36-acs-policy.md).
+Rescan safety remains separate work.
 
 Register the hook on every VM that can claim these reserved PCI devices, and
 do not use PCI hotplug, unguarded QEMU invocations, configuration changes

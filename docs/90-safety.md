@@ -16,9 +16,9 @@
    only with disjoint upstream bridge chains. Register the guard on every VM
    that can claim reserved devices, and do not change ownership while starting
    or running VMs. See [35-vm-guard.md](35-vm-guard.md) for scope and limits.
-4. **Every host reboot**: re-run `scripts/acs-clear.sh` (or your unit) and
-   confirm `0x0001` before trusting benchmarks; platform events re-latch ACS
-   at unpredictable times. A stale ACS costs ~60 % bandwidth *silently*.
+4. **Every host reboot**: apply the explicitly approved ACS policy with
+   affected VMs stopped, and verify using `acs-clear.sh --from-conf --check`.
+   Never assume a universal control word. See [36-acs-policy.md](36-acs-policy.md).
 5. **Verify before benchmark**: `verify-identity.sh` + `peer3` `wrong=0`.
    A mis-mapped identity BAR still produces fast copies — of your data, into
    nowhere (or the wrong GPU). Bandwidth alone proves nothing.
@@ -30,10 +30,11 @@
 - Patched SeaBIOS: moves BAR placement. If your tables are inconsistent
   (window doesn't contain its BAR), the kernel relocates → performance bug,
   **not** a wedge. The wedge class above only needs out-of-band `setpci`.
-- ACS clear: opens DMA-revalidation across the listed chain — standard VFIO
-  trade-off. Apply to the GPU switch chain only, not the whole host, and
-  understand: any passed-through device on that chain can DMA to its
-  siblings. Segment your threat model accordingly (lab vs production).
+- ACS clear: deliberately relaxes PCIe isolation. Peer DMA may bypass the
+  root complex and IOMMU. IOMMU enablement and reported groups do not make
+  this safe for untrusted tenants. Treat each affected subtree as one trusted
+  domain. Explicit opt-in, dedicated bridge allowlists, verified writes and
+  a recovery journal are required. See [36-acs-policy.md](36-acs-policy.md).
 - PCI rescan unit: removes/re-adds a root-port subtree at boot. Scoped to
   `BAR0_ROOTPORT`; do not point it at buses carrying boot/storage devices.
 

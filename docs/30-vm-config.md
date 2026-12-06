@@ -1,7 +1,7 @@
 # 30 · VM & host configuration
 
 ## Prereqs (host)
-- IOMMU on (`amd_iommu=on iommu=pt`; verify `dmesg | -i AMD-Vi` / `DMAR`).
+- IOMMU on (`amd_iommu=on iommu=pt`; verify `dmesg | grep -Ei 'AMD-Vi|DMAR'`).
 - GPUs' BAR0 **assigned and equal** (`cat /sys/bus/pci/devices/*/resource`
   line 1 for each; none may be `0x0`).
 - **Firmware BAR quirk**: some platforms (our Mac Pro 2019) leave the switch
@@ -32,6 +32,11 @@ broken one.
 - `rombar=0` on each vfio device — VBIOS ROM BAR is noise for compute
 - `-debugcon file:/tmp/p2p-sea.log -global isa-debugcon.iobase=0x402` —
   ROM decision log; the cheapest verification you will ever get.
+
+## ACS policy (host)
+Follow [36-acs-policy.md](36-acs-policy.md) for explicit per-set bridge
+approval, security opt-in, dry-run, readback and restoration. Never use
+this technique for mutually untrusted tenants.
 
 ## Ownership guard (before starting a VM)
 Install and register both hook components according to [35-vm-guard.md](35-vm-guard.md).

@@ -211,7 +211,8 @@ def run(argv):
     # Check exit codes and use bounded commands. In particular, a failed
     # qm status/config or ACS helper must never turn into a successful start.
     result = subprocess.run(argv, check=True, capture_output=True, text=True,
-                            timeout=30, env={**os.environ, "LC_ALL": "C"})
+                            timeout=180 if argv[0] == ACS else 30,
+                            env={**os.environ, "LC_ALL": "C"})
     if result.stderr:
         print(result.stderr.rstrip(), file=sys.stderr)
     return result.stdout
@@ -298,8 +299,8 @@ def expand_managed(pci, refs, slots):
 
 
 def check_separate_chains(pci, owners):
-    # The current ACS helper walks every upstream bridge. Disjoint GPU
-    # addresses alone are insufficient if two sets share any such bridge.
+    # Retain conservative physical separation even with the explicit ACS
+    # bridge allowlists.
     if len(set(owners.values())) < 2:
         return
     bridges = {}

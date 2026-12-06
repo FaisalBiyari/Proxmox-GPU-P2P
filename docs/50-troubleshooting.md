@@ -1,9 +1,10 @@
 # 50 · Troubleshooting — symptom → cause → fix
 
 - **Bandwidth ≈ 4.9–6 GiB/s (hairpin rate) but everything "works"**
-  → ACS re-latched (platform events do this silently). `setpci -s <bridge>
-  ECAP_ACS+06.w` on the chain; want `...1`. Rerun acs-clear. (Cost us a full
-  day chasing "QEMU regressions" that were this.)
+  → ACS re-latched. Use the installed ACS manager with the relevant --gpus
+  scope and --check. Stop affected VMs before reapplying; review topology
+  with --discover. Never force a control value or discard recovery state.
+  See [36-acs-policy.md](36-acs-policy.md).
 - **`via SHM/direct` in NCCL_DEBUG** → guest topology: GPUs not siblings
   (virtual switch args missing) or wrong ROM (no `P2P` lines in
   /tmp/p2p-sea.log). `lspci -t` in guest must show one common upstream.

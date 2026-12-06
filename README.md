@@ -40,6 +40,8 @@ config space and firmware placement. Done wrong (raw `setpci` on a *live*
 GPU, secondary bus resets, inconsistent BAR/window maps) it can wedge GPU
 firmware until a **cold power-cycle** — and on some boards wedge the boot.
 The scripts here are deliberately constrained; don't freelance.
+**Trusted environments only:** switch-local DMA can bypass IOMMU isolation.
+Read [docs/36-acs-policy.md](docs/36-acs-policy.md) before enabling ACS.
 
 ## Quickstart
 
@@ -50,8 +52,9 @@ The scripts here are deliberately constrained; don't freelance.
    → prints SeaBIOS tables + QEMU args. *Never hand-copy addresses.*
 3. **Build the ROM**: `docs/20-build-rom.md` (or CI artifact, sha256-pinned)
    — with your tables pasted into the patch
-4. **Persist host bits**: `scripts/acs-clear.sh` + `systemd/` units
-   (ordering against *any* PCI rescan unit — the trap that cost us days)
+4. **Configure ACS**: follow [docs/36-acs-policy.md](docs/36-acs-policy.md)
+   for explicit bridge approval, dry-run, apply and restoration. Enable the
+   boot unit only after qualification; order it after PCI rescans.
 5. **Configure the VM**: args from step 2, both guard components installed and
    registered per [docs/35-vm-guard.md](docs/35-vm-guard.md); pre-bind GPUs to
    vfio-pci with workloads stopped

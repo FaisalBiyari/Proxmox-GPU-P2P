@@ -1,0 +1,42 @@
+name: test-acs-policy
+on:
+  push:
+    paths:
+      - 'scripts/acs-clear.sh'
+      - 'scripts/gpu-p2p-acs*.py'
+      - 'scripts/gpu-p2p-acs-clear.sh'
+      - 'systemd/gpu-p2p-acs-clear.service'
+      - 'hooks/**'
+      - 'tests/test_acs_policy.py'
+      - 'etc/gpu-p2p.conf'
+      - '.github/workflows/test-acs-policy.yml'
+  pull_request:
+    paths:
+      - 'scripts/acs-clear.sh'
+      - 'scripts/gpu-p2p-acs*.py'
+      - 'scripts/gpu-p2p-acs-clear.sh'
+      - 'systemd/gpu-p2p-acs-clear.service'
+      - 'hooks/**'
+      - 'tests/test_acs_policy.py'
+      - 'etc/gpu-p2p.conf'
+      - '.github/workflows/test-acs-policy.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  acs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Syntax checks
+        run: |
+          bash -n scripts/acs-clear.sh
+          bash -n scripts/gpu-p2p-acs-clear.sh
+          python3 -m py_compile scripts/gpu-p2p-acs.py tests/test_acs_policy.py
+      - name: Synthetic ACS tests
+        run: python3 -m unittest discover -s tests -p test_acs_policy.py -v
+      - name: VM guard regression tests
+        run: python3 -m unittest discover -s tests -p test_vm_guard.py -v

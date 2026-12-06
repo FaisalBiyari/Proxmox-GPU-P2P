@@ -1,0 +1,116 @@
+# 36 · ACS policy, security and restoration
+
+## Security boundary
+
+This deliberately relaxes PCIe Access Control Services (ACS). Switch-local
+peer DMA can bypass the root complex and IOMMU. An enabled IOMMU, VFIO
+binding, Source Validation and distinct reported IOMMU groups do NOT
+guarantee isolation; Linux may have formed those groups before the ACS
+changes. Treat each affected physical subtree as a single trusted domain.
+Never use this for mutually untrusted tenants or devices. Separate GPU
+ownership and physical chains are administrative safeguards, not a security
+certification.
+
+## Install and configure
+
+Stop affected VMs and workloads, prevent concurrent VM starts and PCI
+hotplug/rescans, and arrange console access. Install the companion VM guard
+per [35-vm-guard.md](35-vm-guard.md) and then, as root:
+
+```sh
+install -o root -g root -m 0755 scripts/gpu-p2p-acs.py /usr/local/sbin/gpu-p2p-acs.py
+install -o root -g root -m 0755 scripts/acs-clear.sh /usr/local/sbin/acs-clear.sh
+install -o root -g root -m 0755 scripts/gpu-p2p-acs-clear.sh /usr/local/sbin/gpu-p2p-acs-clear.sh
+/usr/local/sbin/acs-clear.sh --from-conf --discover
+```
+
+Discovery is read-only for PCI configuration space. Review candidates against
+the actual physical PCI tree (lspci -D -t). A candidate with foreign
+descendants is ineligible. Never copy bridge addresses from another machine.
+In /etc/gpu-p2p.conf specify the reviewed, necessary ACS-capable bridges using
+full lowercase BDFs, per owner set; for example the following empty lists
+must be filled before writes are allowed:
+
+```sh
+ACS_BRIDGES_SET_A=""
+ACS_BRIDGES_SET_B=""
+# Set YES only after accepting the security boundary described above.
+ACS_TRUSTED_SINGLE_OWNER="NO"
+```
+
+All endpoints below each approved bridge must belong to that owner's GPU
+slots and be bound to vfio-pci; their IOMMU groups must not contain unrelated
+endpoints or bridges outside the dedicated chain. Unlisted ancestors remain
+untouched; if required redirect controls remain enabled there, P2P may be
+slower or unavailable. Do not widen the scope to unrelated hardware.
+
+```sh
+/usr/local/sbin/acs-clear.sh --from-conf --dry-run
+/usr/local/sbin/acs-clear.sh --from-conf
+/usr/local/sbin/acs-clear.sh --from-conf --check
+```
+
+--gpus selects the entire owner set(s) containing the requested configured
+GPU BDFs. The guard scopes its call to the starting VM's set; a different
+disjoint set may keep running. Apply/restore require selected owners stopped
+and no QEMU PID file. Do not race manual operations against starts, hotplug,
+rescans, configuration changes or other register writers. The ACS lock
+serializes ACS operations, not arbitrary QEMU or administrator activity.
+All affected devices must be idle and under the registered owner's control.
+
+## Register policy
+
+Read the standard ACS extended capability (ID 0x000d). Preserve the tested
+lab policy: clear advertised Translation Blocking, Request Redirect,
+Completion Redirect and Upstream Forwarding (mask 0x001e); enable
+advertised Source Validation (0x0001). Preserve other bits, including
+Egress Control and Direct Translated P2P. The original reference value
+0x001d becomes 0x0001 when supported; other hardware may legitimately have
+different values. Use --check rather than a universal magic value.
+
+Only the two-byte ACS control word on approved PCI-to-PCI bridges is
+written; no endpoint configuration writes, resets, driver unbinds or
+rescans. Writes and final values are read back. The root-only per-boot
+journal /run/proxmox-gpu-p2p/acs-state.json saves the first observed control
+values before changes, not assumed firmware defaults. A failure attempts
+rollback of all attempted writes, including partial writes. If rollback
+fails, keep affected VMs stopped, preserve the journal and investigate
+offline with console access.
+
+## Restore
+
+In a maintenance window stop affected VMs, prevent concurrent starts and
+disable the ACS service before removing the policy:
+
+```sh
+systemctl disable --now gpu-p2p-acs-clear.service
+/usr/local/sbin/acs-clear.sh --from-conf --restore
+```
+
+Restore only managed bits to their recorded original values, preserving
+unrelated current bits. Keep ownership and allowlists unchanged until
+restoration succeeds. The journal is bound to the boot and observed bridge
+identity, config inode and ACS capability; changed topology/identity or
+unexpected register drift requires manual review. Do not delete the journal
+to bypass refusal. The journal is volatile across reboot; copy it to a
+secure administrative backup if needed. A warm reboot is not proof of
+restored isolation. If the original state was already modified, restore
+does not guarantee platform defaults. Recover offline (potentially a cold
+power cycle) and verify platform isolation independently.
+
+## Boot integration
+
+After verified manual application, install and enable the systemd unit.
+Order after PCI rescan services and pve-cluster.service, before
+pve-guests.service. The pre-start hook rechecks ACS; ordering alone does
+not propagate failures. Stopping the unit does not automatically restore
+ACS because affected VMs may still be running.
+
+## Testing
+
+```sh
+python3 -m unittest discover -s tests -p test_acs_policy.py -v
+```
+
+Synthetic tests do not access live PCI hardware. Host qualification of
+readback, restoration, topology and P2P performance remains mandatory.
