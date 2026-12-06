@@ -31,9 +31,12 @@ The reference lab addresses and ROM are not portable defaults.
    check `lspci -vv` Resource Status windows are all `[size=...]` assigned.
 
 ## Risk surface of this repo's artifacts
-- Patched SeaBIOS: moves BAR placement. If your tables are inconsistent
-  (window doesn't contain its BAR), the kernel relocates → performance bug,
-  **not** a wedge. The wedge class above only needs out-of-band `setpci`.
+- Patched SeaBIOS: requires an explicit reviewed profile. The default ROM
+  has identity placement disabled. Enabled firmware refuses inconsistent
+  guest topology, BAR size/type, address plan or readback. This reduces risk
+  but does not establish host identity or hardware safety. A wrong map can
+  misroute DMA or wedge devices; never bypass refusal. See
+  [20-build-rom.md](20-build-rom.md).
 - ACS clear: deliberately relaxes PCIe isolation. Peer DMA may bypass the
   root complex and IOMMU. IOMMU enablement and reported groups do not make
   this safe for untrusted tenants. Treat each affected subtree as one trusted

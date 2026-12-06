@@ -15,8 +15,9 @@
   → firmware inconsistent (inconsistent BAR/window maps) or out-of-band
   config writes. Cold power-cycle; verify tables came from one generator run.
 - **Guest boots, kernel resources ≠ identity (relocated `0x38xx...`)**
-  → bridge windows don't cover identity range (ROM not applied? hole64 args
-  missing/wrong size). debugcon log is ground truth.
+  → verify the set-specific ROM and profile against the host and guest.
+  Check firmware PASS/refusal and guest resources; logs alone do not prove
+  host identity.
 - **`Can't add chassis slot, error -16`** on `qm start`
   → pcie chassis number collision with PVE's own pci-bridge `chassis_nr`.
   `scripts/chassis-check.sh <vmid>`; use chassis=41.. (generator default).
@@ -34,7 +35,8 @@
   configuration interface, then compare `qm config <vmid> --current 1` and
   `qm config <vmid>`. Do not edit a live VM configuration to bypass the guard.
 - **All fast but output garbage** (`wrong>0`) → identity table shifted a
-  slot (bus numbering ≠ what ROM assumed — `lspci -t` the guest FIRST).
+  slot or other identity/data error. Stop and compare actual host and
+  guest mapping. The hardened firmware rejects detectable topology errors.
 - **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;
   cold cycle; if repeated, suspect physical (riser/cable), not software.
 
@@ -42,3 +44,7 @@
   → review [37-bar-recovery.md](37-bar-recovery.md). Do not use a global PCI
   rescan or remove a root port without reviewing its entire subtree. A failed
   recovery marker requires offline investigation; do not bypass it.
+
+- **Firmware logs P2P REFUSE or P2P DISABLED** → stop the VM. Review the
+  exact profile, PCI topology, BAR sizes, aperture and ROM path. Never
+  bypass refusal or benchmark a disabled ROM.

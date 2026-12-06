@@ -1,112 +1,439 @@
 From: Proxmox-GPU-P2P <lab@localhost>
-Subject: [PATCH] pciinit: P2P identity BAR placement + bridge window forcing
+Subject: [PATCH] pciinit: validate and reserve explicit P2P identity allocations
 
-Place device-memory BARs at their host-physical addresses so PCIe switches
-route GPU-to-GPU TLPs locally (switch-local P2P through VFIO), and program
-parent-bridge prefetch windows to keep firmware and kernel views consistent.
-Doorbell BARs (CPU MMIO only) are parked at any in-window slot - identity is
-required only for BARs that carry peer traffic.
-
-Tables are machine-specific; use scripts/gen-vm-args.py to generate them with
-matching QEMU arguments. Base: SeaBIOS upstream b52ca86e (v1.17.0), which is
-also the SeaBIOS commit shipped by Proxmox VE 9's qemu package.
+Base: SeaBIOS b52ca86e094d19b58e2304417787e96b940e39c6.
+Default profile is disabled. A generated, reviewed profile is required.
 ---
+diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
 --- a/src/fw/pciinit.c
 +++ b/src/fw/pciinit.c
-@@ -1063,6 +1063,58 @@
- #define PCI_MEMORY_SHIFT        16
- #define PCI_PREF_MEMORY_SHIFT   16
+@@ -61,9 +61,11 @@
+     struct pci_device *dev;
+     int bar;
+     u64 size;
+-    u64 align;
+-    int is64;
+-    enum pci_region_type type;
++    u64 align;
++    u64 raw_size;   // Unrounded BAR size from PCI probing.
++    u64 fixed_addr; // Nonzero only for prevalidated P2P allocation.
++    int is64;
++    enum pci_region_type type;
+     struct hlist_node node;
+ };
  
+@@ -892,14 +894,16 @@
+             if (size == 0)
+                 continue;
+ 
+-            if (type != PCI_REGION_TYPE_IO && size < PCI_DEVICE_MEM_MIN)
++            u64 raw_size = size;
++            if (type != PCI_REGION_TYPE_IO && size < PCI_DEVICE_MEM_MIN)
+                 size = PCI_DEVICE_MEM_MIN;
+             struct pci_region_entry *entry = pci_region_create_entry(
+                 bus, pci, i, size, size, type, is64);
+-            if (!entry)
+-                return -1;
+-
+-            if (is64)
++            if (!entry)
++                return -1;
++            entry->raw_size = raw_size;
 +
-+/* ==== P2P identity placement (Proxmox-GPU-P2P, LGPL-3.0) ==================
-+ * Peer-to-peer TLPs are routed by destination address. For a PCIe switch to
-+ * forward GPU->GPU traffic between its own downstream ports (instead of
-+ * hairpinning up the uplink to the root port), the address the guest driver
-+ * uses for the peer MUST equal the peer's HOST-PHYSICAL BAR address.
-+ *
-+ * This patch makes firmware place listed BARs at fixed guest addresses
-+ * (identity for device-memory BARs; anywhere-in-window for doorbells, which
-+ * are CPU MMIO remapped by the IOMMU and need no identity), and programs the
-+ * parent bridges' prefetch windows to cover them consistently.
-+ *
-+ * The tables are MACHINE-SPECIFIC. Generate them together with matching QEMU
-+ * args using scripts/gen-vm-args.py (reads host sysfs; no hand-copied hex).
-+ * Example table below = reference lab: 4x AMD V620 (32 GiB BAR0) on a PLX
-+ * switch, presented to the guest under a QEMU x3130 virtual switch
-+ * (upstream port sec=1, downstream ports sec=2..5, GPUs on buses 2..5).
-+ * ========================================================================== */
-+#define P2P_N(a) (sizeof(a) / sizeof((a)[0]))
++            if (is64)
+                 i++;
+         }
+     }
+@@ -1061,9 +1065,11 @@
+ 
+ #define PCI_IO_SHIFT            8
+ #define PCI_MEMORY_SHIFT        16
+-#define PCI_PREF_MEMORY_SHIFT   16
+-
+-static void
++#define PCI_PREF_MEMORY_SHIFT   16
 +
-+struct p2p_bar_id { u8 bus; u8 bar; u64 addr; };
-+static const struct p2p_bar_id p2p_bar_ids[] = {
-+    { 2, 0, 0xc0000000000ULL },   /* GPU0 BAR0 identity (host: 26:00.0) */
-+    { 2, 2, 0xc0800000000ULL },   /* GPU0 doorbell (in-window slot)     */
-+    { 3, 0, 0xc1000000000ULL },   /* GPU1 (host 29:00.0) */
-+    { 3, 2, 0xc0c00000000ULL },
-+    { 4, 0, 0xc1800000000ULL },   /* GPU2 (host 2c:00.0) */
-+    { 4, 2, 0xc2000000000ULL },
-+    { 5, 0, 0xc2800000000ULL },   /* GPU3 (host 2f:00.0) */
-+    { 5, 2, 0xc3000000000ULL },
-+};
++#include "p2p-identity.h"
 +
-+struct p2p_window { u8 sec_bus; u64 lo, hi; };   /* hi inclusive */
-+static const struct p2p_window p2p_windows[] = {
-+    { 1, 0xc0000000000ULL, 0xc3fffffffffULL },   /* switch upstream: full span */
-+    { 2, 0xc0000000000ULL, 0xc0bffffffffULL },
-+    { 3, 0xc0c00000000ULL, 0xc17ffffffffULL },
-+    { 4, 0xc1800000000ULL, 0xc27ffffffffULL },
-+    { 5, 0xc2800000000ULL, 0xc33ffffffffULL },
-+};
-+
-+static u64 p2p_identity_addr(struct pci_device *dev, int bar)
-+{
-+    unsigned int i;
-+    if ((dev->bdf & 0xff) != 0)
-+        return 0;
-+    for (i = 0; i < P2P_N(p2p_bar_ids); i++)
-+        if (p2p_bar_ids[i].bus == (dev->bdf >> 8) && p2p_bar_ids[i].bar == bar)
-+            return p2p_bar_ids[i].addr;
-+    return 0;
-+}
-+
- static void
++static void
  pci_region_map_one_entry(struct pci_region_entry *entry, u64 addr)
  {
-@@ -1072,6 +1124,12 @@
-                 entry->dev,
-                 entry->bar, addr, entry->size, region_type_name[entry->type]);
+     if (entry->bar >= 0) {
+@@ -1101,20 +1107,30 @@
+     struct hlist_node *n;
+     struct pci_region_entry *entry;
+     hlist_for_each_entry_safe(entry, n, &r->list, node) {
+-        u64 addr = r->base;
+-        r->base += entry->size;
++        u64 addr = entry->fixed_addr;
++        if (!addr) {
++            addr = r->base;
++            r->base += entry->size;
++        }
+         if (entry->bar == -1)
+             // Update bus base address if entry is a bridge region
+             busses[entry->dev->secondary_bus].r[entry->type].base = addr;
+-        pci_region_map_one_entry(entry, addr);
+-        hlist_del(&entry->node);
++        pci_region_map_one_entry(entry, addr);
++        p2p_verify_entry(entry, addr);
++        hlist_del(&entry->node);
+         free(entry);
+     }
+ }
  
-+        u64 p2p = p2p_identity_addr(entry->dev, entry->bar);
-+        if (p2p) {
-+            dprintf(1, "PCI: P2P identity bdf=%pP bar %d %08llx -> %08llx\n",
-+                    entry->dev, entry->bar, addr, p2p);
-+            addr = p2p;
-+        }
-         pci_set_io_region_addr(entry->dev, entry->bar, addr, entry->is64);
-         return;
+-static void pci_bios_map_devices(struct pci_bus *busses)
+-{
+-    if (pci_bios_init_root_regions_io(busses))
++static void pci_bios_map_devices(struct pci_bus *busses)
++{
++#if P2P_PROFILE_ENABLED
++    p2p_map_devices(busses);
++    return;
++#else
++    dprintf(1, "PCI: P2P DISABLED: no host-specific profile built in\n");
++#endif
++    if (pci_bios_init_root_regions_io(busses))
+         panic("PCI: out of I/O address space\n");
+ 
+     dprintf(1, "PCI: 32: %016llx - %016llx\n", pcimem_start, pcimem_end);
+@@ -1213,8 +1229,11 @@
+         pci_pad_mem64 = 0;
+ 
+     dprintf(1, "=== PCI bus & bridge init ===\n");
+-    if (pci_probe_host() != 0) {
+-        return;
++    if (pci_probe_host() != 0) {
++#if P2P_PROFILE_ENABLED
++        panic("PCI: P2P REFUSE: PCI host probe failed\n");
++#endif
++        return;
      }
-@@ -1087,6 +1145,24 @@
-     if (entry->type == PCI_REGION_TYPE_MEM) {
-         pci_config_writew(bdf, PCI_MEMORY_BASE, addr >> PCI_MEMORY_SHIFT);
-         pci_config_writew(bdf, PCI_MEMORY_LIMIT, limit >> PCI_MEMORY_SHIFT);
+     pci_bios_init_bus();
+ 
+@@ -1226,13 +1245,20 @@
+ 
+     dprintf(1, "=== PCI new allocation pass #1 ===\n");
+     struct pci_bus *busses = malloc_tmp(sizeof(*busses) * (MaxPCIBus + 1));
+-    if (!busses) {
+-        warn_noalloc();
+-        return;
++    if (!busses) {
++#if P2P_PROFILE_ENABLED
++        panic("PCI: P2P REFUSE: PCI allocation failed\n");
++#endif
++        warn_noalloc();
++        return;
+     }
+     memset(busses, 0, sizeof(*busses) * (MaxPCIBus + 1));
+-    if (pci_bios_check_devices(busses))
+-        return;
++    if (pci_bios_check_devices(busses)) {
++#if P2P_PROFILE_ENABLED
++        panic("PCI: P2P REFUSE: device sizing failed\n");
++#endif
++        return;
 +    }
-+    if (entry->type == PCI_REGION_TYPE_PREFMEM && entry->bar < 0) {
-+        u8 sec = pci_config_readb(bdf, PCI_SECONDARY_BUS);
-+        unsigned int w;
-+        for (w = 0; w < P2P_N(p2p_windows); w++) {
-+            if (p2p_windows[w].sec_bus != sec)
-+                continue;
-+            u64 lo = p2p_windows[w].lo, hi = p2p_windows[w].hi;
-+            dprintf(1, "PCI: P2P bridge sec=%u window %08llx-%08llx\n",
-+                    sec, lo, hi);
-+            pci_config_writew(bdf, PCI_PREF_MEMORY_BASE,
-+                              (u32)lo >> PCI_PREF_MEMORY_SHIFT);
-+            pci_config_writew(bdf, PCI_PREF_MEMORY_LIMIT,
-+                              (u32)hi >> PCI_PREF_MEMORY_SHIFT);
-+            pci_config_writel(bdf, PCI_PREF_BASE_UPPER32, lo >> 32);
-+            pci_config_writel(bdf, PCI_PREF_LIMIT_UPPER32, hi >> 32);
-+            return;
-+        }
-     }
-     if (entry->type == PCI_REGION_TYPE_PREFMEM) {
-         pci_config_writew(bdf, PCI_PREF_MEMORY_BASE, addr >> PCI_PREF_MEMORY_SHIFT);
+ 
+     dprintf(1, "=== PCI new allocation pass #2 ===\n");
+     pci_bios_map_devices(busses);
+diff --git a/src/fw/p2p-identity.h b/src/fw/p2p-identity.h
+new file mode 100644
+--- /dev/null
++++ b/src/fw/p2p-identity.h
+@@ -0,0 +1,285 @@
++/* PCI identity allocation for SeaBIOS. LGPL-3.0; see upstream notices.
++ * Included from pciinit.c after the normal sizing functions. */
++#ifndef P2P_IDENTITY_H
++#define P2P_IDENTITY_H
++
++struct p2p_gpu_spec {
++    u8 bus;
++    u16 vendor, device, class;
++    u8 db_bar;
++    u64 bar0, size0, doorbell, db_size;
++    u64 lo, hi; /* downstream window, half-open */
++};
++
++#include "p2p-profile.h"
++
++#if P2P_PROFILE_ENABLED
++#define P2P_N (sizeof(p2p_gpus) / sizeof(p2p_gpus[0]))
++#define P2P_MIB (1ULL << 20)
++#define P2P_GIB (1ULL << 30)
++#define P2P_4G (1ULL << 32)
++
++static void pci_region_map_entries(struct pci_bus *, struct pci_region *);
++
++static void
++p2p_require(int condition, const char *reason)
++{
++    if (!condition)
++        panic("PCI: P2P REFUSE: %s\n", reason);
++}
++
++static int
++p2p_pow2(u64 n)
++{
++    return n && !(n & (n - 1));
++}
++
++static int
++p2p_contains(u64 lo, u64 hi, u64 start, u64 size)
++{
++    return lo < hi && start >= lo && start < hi && size && size <= hi - start;
++}
++
++static int
++p2p_overlap(u64 a, u64 as, u64 b, u64 bs)
++{
++    /* Caller has already validated both non-overflowing intervals. */
++    return a < b + bs && b < a + as;
++}
++
++static struct pci_device *
++p2p_device(u16 bdf)
++{
++    struct pci_device *dev;
++    foreachpci(dev)
++        if (dev->bdf == bdf)
++            return dev;
++    return NULL;
++}
++
++static void
++p2p_bridge(struct pci_device *dev, u16 id, unsigned int type,
++           struct pci_device *parent, u8 sec)
++{
++    p2p_require(dev && dev->vendor == 0x104c && dev->device == id
++                && dev->class == PCI_CLASS_BRIDGE_PCI
++                && (dev->header_type & 0x7f) == PCI_HEADER_TYPE_BRIDGE
++                && dev->parent == parent && dev->secondary_bus == sec,
++                "unexpected virtual switch bridge identity/topology");
++    u8 cap = pci_find_capability(dev->bdf, PCI_CAP_ID_EXP, 0);
++    p2p_require(cap && ((pci_config_readw(dev->bdf, cap + PCI_EXP_FLAGS)
++                         & PCI_EXP_FLAGS_TYPE) >> 4) == type,
++                "unexpected PCIe port type");
++    p2p_require((pci_config_readw(dev->bdf, PCI_PREF_MEMORY_BASE)
++                 & PCI_PREF_RANGE_TYPE_MASK) == PCI_PREF_RANGE_TYPE_64,
++                "bridge has no 64-bit prefetch window");
++}
++
++static struct pci_region_entry *
++p2p_entry(struct pci_region *r, struct pci_device *dev, int bar)
++{
++    struct pci_region_entry *entry, *found = NULL;
++    hlist_for_each_entry(entry, &r->list, node) {
++        if (entry->dev != dev || entry->bar != bar)
++            continue;
++        p2p_require(!found, "duplicate allocator entry");
++        found = entry;
++    }
++    p2p_require(found && found->is64 && found->type == PCI_REGION_TYPE_PREFMEM,
++                "missing/non-64-bit prefetch allocator entry");
++    return found;
++}
++
++static void
++p2p_pin_bar(struct pci_region *r, struct pci_device *dev, int bar,
++            u64 addr, u64 size)
++{
++    struct pci_region_entry *e = p2p_entry(r, dev, bar);
++    p2p_require(e->raw_size == size && e->size == size && e->align == size && !e->fixed_addr,
++                "BAR size/alignment differs from profile");
++    e->fixed_addr = addr;
++}
++
++static void
++p2p_pin_window(struct pci_region *r, struct pci_device *dev, u64 lo, u64 hi)
++{
++    struct pci_region_entry *e = p2p_entry(r, dev, -1);
++    p2p_require(!e->fixed_addr && hi > lo, "invalid or duplicate bridge window");
++    /* The explicit child placement supersedes the normal packed size and
++     * its alignment padding. All child entries are validated separately. */
++    e->size = hi - lo;
++    e->fixed_addr = lo;
++}
++
++static u64
++p2p_plan(struct pci_bus *busses)
++{
++    p2p_require(P2P_N >= 2 && P2P_N <= 8 && MaxPCIBus >= P2P_N + 1,
++                "profile GPU count or bus inventory invalid");
++    p2p_require(pci_find_device(0x8086, 0x29c0) && CPULongMode,
++                "P2P requires a Q35 64-bit guest");
++    const u64 lo = P2P_HOLE_START, len = P2P_HOLE_SIZE;
++    p2p_require(lo >= P2P_4G && p2p_pow2(len) && len >= P2P_GIB
++                && !(lo & (len - 1)) && len <= (u64)-1 - lo
++                && pci_mem64_top && lo + len <= pci_mem64_top,
++                "invalid 64-bit aperture or guest physical address width");
++    u64 reserved = le64_to_cpu(romfile_loadint("etc/reserved-memory-end", 0));
++    p2p_require(RamSizeOver4G <= (u64)-1 - P2P_4G
++                && lo >= P2P_4G + RamSizeOver4G && lo >= reserved
++                && !e820_is_used(lo, len), "P2P aperture overlaps RAM/reserved memory");
++
++    struct pci_device *up = busses[1].bus_dev;
++    p2p_bridge(up, 0x8232, PCI_EXP_TYPE_UPSTREAM, NULL, 1);
++    p2p_require(pci_bdf_to_bus(up->bdf) == 0, "upstream not on root bus");
++    unsigned int i;
++    u64 end = lo;
++    for (i = 0; i < P2P_N; i++) {
++        const struct p2p_gpu_spec *s = &p2p_gpus[i];
++        p2p_require(s->bus == i + 2 && s->lo >= end
++                    && !(s->lo & (P2P_MIB - 1)) && !(s->hi & (P2P_MIB - 1))
++                    && p2p_contains(lo, lo + len, s->lo, s->hi > s->lo ? s->hi - s->lo : 0),
++                    "invalid/overlapping downstream window");
++        p2p_require(p2p_pow2(s->size0) && p2p_pow2(s->db_size)
++                    && s->db_bar >= 2 && s->db_bar <= 4
++                    && !(s->bar0 & (s->size0 - 1)) && !(s->doorbell & (s->db_size - 1))
++                    && p2p_contains(s->lo, s->hi, s->bar0, s->size0)
++                    && p2p_contains(s->lo, s->hi, s->doorbell, s->db_size)
++                    && !p2p_overlap(s->bar0, s->size0, s->doorbell, s->db_size),
++                    "invalid or overlapping fixed BAR ranges");
++        struct pci_device *down = busses[s->bus].bus_dev;
++        p2p_bridge(down, 0x8233, PCI_EXP_TYPE_DOWNSTREAM, up, s->bus);
++        p2p_require(down->bdf == pci_to_bdf(1, i, 0),
++                    "unexpected downstream port BDF");
++        struct pci_device *gpu = p2p_device(pci_to_bdf(s->bus, 0, 0));
++        p2p_require(gpu && gpu->parent == down && gpu->vendor == s->vendor
++                    && gpu->device == s->device && gpu->class == s->class
++                    && (gpu->header_type & 0x7f) == PCI_HEADER_TYPE_NORMAL
++                    && ((gpu->class >> 8) == 0x03 || (gpu->class >> 8) == 0x12),
++                    "GPU BDF/vendor/device/class/topology mismatch");
++        struct pci_region *pref = &busses[s->bus].r[PCI_REGION_TYPE_PREFMEM];
++        p2p_pin_bar(pref, gpu, 0, s->bar0, s->size0);
++        p2p_pin_bar(pref, gpu, s->db_bar, s->doorbell, s->db_size);
++        struct pci_region_entry *e;
++        hlist_for_each_entry(e, &pref->list, node)
++            p2p_require(e->fixed_addr != 0, "unexpected prefetch BAR in GPU subtree");
++        struct pci_device *dev;
++        foreachpci(dev)
++            if (dev->parent == down)
++                p2p_require(dev == gpu, "unexpected function/device below downstream port");
++        p2p_pin_window(&busses[1].r[PCI_REGION_TYPE_PREFMEM], down, s->lo, s->hi);
++        end = s->hi;
++    }
++    struct pci_device *dev;
++    foreachpci(dev) {
++        if (dev->parent != up)
++            continue;
++        int known = 0;
++        for (i = 0; i < P2P_N; i++)
++            known |= dev == busses[p2p_gpus[i].bus].bus_dev;
++        p2p_require(known, "unexpected device on virtual switch bus");
++    }
++    struct pci_region_entry *e;
++    hlist_for_each_entry(e, &busses[1].r[PCI_REGION_TYPE_PREFMEM].list, node)
++        p2p_require(e->fixed_addr != 0, "unexpected prefetch resource on switch bus");
++    p2p_pin_window(&busses[0].r[PCI_REGION_TYPE_PREFMEM], up, lo, end);
++    return end;
++}
++
++/* All other high root resources are allocated beyond the reserved switch
++ * range, with their own alignment. Refuse rather than collide or wrap. */
++static u64
++p2p_plan_other_high(struct pci_region *r, u64 cursor, u64 limit)
++{
++    struct pci_region_entry *e;
++    hlist_for_each_entry(e, &r->list, node) {
++        if (e->fixed_addr)
++            continue;
++        p2p_require(e->is64 && (e->bar >= 0 || e->type == PCI_REGION_TYPE_PREFMEM),
++                    "unsupported high root resource");
++        p2p_require(p2p_pow2(e->align) && cursor <= (u64)-1 - (e->align - 1),
++                    "high allocator alignment overflow");
++        cursor = ALIGN(cursor, e->align);
++        p2p_require(p2p_contains(P2P_HOLE_START, limit, cursor, e->size),
++                    "insufficient aperture for other 64-bit PCI resources");
++        e->fixed_addr = cursor;
++        cursor += e->size;
++    }
++    return cursor;
++}
++
++static void
++p2p_verify_entry(struct pci_region_entry *e, u64 addr)
++{
++    if (!e->fixed_addr)
++        return;
++    u16 bdf = e->dev->bdf;
++    if (e->bar >= 0) {
++        u32 ofs = pci_bar(e->dev, e->bar);
++        u32 low = pci_config_readl(bdf, ofs);
++        u64 got = (low & (u32)PCI_BASE_ADDRESS_MEM_MASK)
++            | ((u64)pci_config_readl(bdf, ofs + 4) << 32);
++        p2p_require(got == addr, "BAR readback mismatch");
++        p2p_require((low & 0xf) == (PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                    (e->type == PCI_REGION_TYPE_PREFMEM ? PCI_BASE_ADDRESS_MEM_PREFETCH : 0)),
++                    "64-bit BAR type readback mismatch");
++        dprintf(1, "PCI: P2P mapped bdf=%pP bar=%d addr=%016llx size=%016llx\n",
++                e->dev, e->bar, addr, e->size);
++    } else if (e->type == PCI_REGION_TYPE_PREFMEM) {
++        u16 base = pci_config_readw(bdf, PCI_PREF_MEMORY_BASE);
++        u16 limit = pci_config_readw(bdf, PCI_PREF_MEMORY_LIMIT);
++        u64 lo = ((u64)pci_config_readl(bdf, PCI_PREF_BASE_UPPER32) << 32)
++            | ((u64)(base & 0xfff0) << PCI_PREF_MEMORY_SHIFT);
++        u64 hi = ((u64)pci_config_readl(bdf, PCI_PREF_LIMIT_UPPER32) << 32)
++            | ((u64)(limit & 0xfff0) << PCI_PREF_MEMORY_SHIFT) | (P2P_MIB - 1);
++        p2p_require((base & 0xf) == PCI_PREF_RANGE_TYPE_64
++                    && (limit & 0xf) == PCI_PREF_RANGE_TYPE_64
++                    && lo == addr && hi == addr + e->size - 1,
++                    "bridge prefetch window readback mismatch");
++        dprintf(1, "PCI: P2P bridge sec=%u window=%016llx-%016llx\n",
++                e->dev->secondary_bus, lo, hi);
++    } else {
++        p2p_require(0, "unexpected fixed non-prefetch bridge");
++    }
++}
++
++static void
++p2p_map_devices(struct pci_bus *busses)
++{
++    u64 cursor = p2p_plan(busses);
++    struct pci_region r64_mem = {0}, r64_pref = {0};
++    pci_region_migrate_64bit_entries(&busses[0].r[PCI_REGION_TYPE_MEM], &r64_mem);
++    pci_region_migrate_64bit_entries(&busses[0].r[PCI_REGION_TYPE_PREFMEM], &r64_pref);
++    p2p_require(!pci_bios_init_root_regions_io(busses)
++                && !pci_bios_init_root_regions_mem(busses),
++                "insufficient ordinary PCI I/O or 32-bit MMIO");
++    /* Confirm fixed root window migrated rather than entering 32-bit allocator. */
++    struct pci_region_entry *entry;
++    int found = 0;
++    hlist_for_each_entry(entry, &r64_pref.list, node)
++        found |= entry->dev == busses[1].bus_dev && entry->bar == -1
++            && entry->fixed_addr == P2P_HOLE_START;
++    p2p_require(found, "switch window not in high prefetch allocator");
++    u64 limit = P2P_HOLE_START + P2P_HOLE_SIZE;
++    cursor = p2p_plan_other_high(&r64_mem, cursor, limit);
++    p2p_plan_other_high(&r64_pref, cursor, limit);
++    pcimem64_start = P2P_HOLE_START;
++    pcimem64_end = limit; /* ACPI root aperture includes all planned high MMIO */
++    dprintf(1, "PCI: P2P validated profile, aperture=%016llx-%016llx\n",
++            pcimem64_start, pcimem64_end);
++    pci_region_map_entries(busses, &r64_mem);
++    pci_region_map_entries(busses, &r64_pref);
++    int bus, type;
++    for (bus = 0; bus <= MaxPCIBus; bus++)
++        for (type = 0; type < PCI_REGION_TYPE_COUNT; type++)
++            pci_region_map_entries(busses, &busses[bus].r[type]);
++    dprintf(1, "PCI: P2P PASS: fixed allocation and readback complete\n");
++}
++#else
++static void
++p2p_verify_entry(struct pci_region_entry *entry, u64 addr)
++{
++    (void)entry;
++    (void)addr;
++}
++#endif
++#endif
+diff --git a/src/fw/p2p-profile.h b/src/fw/p2p-profile.h
+new file mode 100644
+--- /dev/null
++++ b/src/fw/p2p-profile.h
+@@ -0,0 +1,5 @@
++/* Safe default; replace only with a validated host-specific generated header. */
++#ifndef P2P_PROFILE_H
++#define P2P_PROFILE_H
++#define P2P_PROFILE_ENABLED 0
++#endif

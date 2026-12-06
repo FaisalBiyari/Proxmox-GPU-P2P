@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
 gen-vm-args.py — generate a CONSISTENT set of:
-  1. SeaBIOS p2p tables (for patches/seabios/0001-*.patch)
+  1. Validated host-specific JSON firmware profile (--profile-out)
   2. QEMU/PVE VM arguments (virtual switch + hole64 + ROM)
   3. Host preflight checklist
 from live host sysfs. NEVER hand-copy hex constants — that is how campaigns die.
 
 Run ON THE PROXMOX HOST as root. Example:
-    ./gen-vm-args.py --gpus 0000:26:00.0,0000:29:00.0,0000:2c:00.0,0000:2f:00.0
+    python3 gen-vm-args.py --gpus <full-BDFs> --profile-out profile.json --rom /absolute/path/to/set-specific.bin
 
 MIT licensed. Output is deterministic for given inputs.
 """
-import argparse, os, sys
+import argparse, importlib.util, json, os, re, sys
+from pathlib import Path
 
 SYS = "/sys/bus/pci/devices"
 MIB = 0x100000
@@ -22,7 +23,7 @@ def read_resource(bdf, idx):
         sys.exit(f"FATAL: {path} missing (device absent?)")
     line = open(path).read().splitlines()[idx]
     lo, hi, flags = (int(x, 16) for x in line.split())
-    if lo == 0 and hi == 0:
+    if lo == 0 or hi < lo or flags & 0x30000000:
         return None
     return lo, hi, flags
 
@@ -33,20 +34,27 @@ def main():
     ap.add_argument("--db-bar", type=int, default=2,
                     help="doorbell BAR index to give an in-window slot (default 2)")
     ap.add_argument("--db-size", default=None,
-                    help="doorbell BAR size e.g. 4M (needed when host firmware leaves "
-                         "it unassigned; default: sysfs, else 16M safe slot)")
+                    help="optional exact size assertion, e.g. 4M; assigned sysfs BAR required")
     ap.add_argument("--vmid", type=int, help="also print 'qm set' command for this VMID")
-    ap.add_argument("--rom", default="/var/lib/vz/template/qemu/seabios-p2p.bin")
+    ap.add_argument("--rom", required=True, help="absolute, set-specific ROM deployment path")
+    ap.add_argument("--profile-out", type=Path, required=True,
+                    help="write validated JSON profile (new file; never overwrite)")
     a = ap.parse_args()
 
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]+", a.rom):
+        sys.exit("FATAL: ROM path must be absolute and contain no whitespace or shell metacharacters")
     gpus = sorted(g.strip() for g in a.gpus.split(",") if g.strip())
+    if len(set(gpus)) != len(gpus) or any(not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", g) for g in gpus):
+        sys.exit("FATAL: expected distinct full lowercase GPU BDFs")
+    if a.db_bar not in (2, 3, 4):
+        sys.exit("FATAL: expected a 64-bit doorbell BAR at index 2, 3 or 4")
     n = len(gpus)
     if n < 2:
         sys.exit("FATAL: need >= 2 GPUs")
     if n > 8:
         sys.exit("FATAL: >8 GPUs untested")
 
-    # resource file = ONE line per BAR (64-bit pairs merged): BARn -> line n
+    # Linux sysfs resource indexes BARs by their PCI BAR register slot.
     def parse_sz(s):
         s = s.strip().upper().rstrip("B")
         mult = {"K": 1024, "M": 1024**2, "G": 1024**3}.get(s[-1], 1)
@@ -59,19 +67,26 @@ def main():
         if bar0 is None:
             sys.exit(f"FATAL: {g} BAR0 UNASSIGNED on host (firmware BAR quirk? "
                      f"see docs/30-vm-config.md rescan note)")
-        db_sz = (db[1] - db[0] + 1) if db else ext_db
-        if db_sz is None:
-            db_sz = 16 << 20
-            print(f"# WARNING: {g} doorbell BAR{a.db_bar} unassigned on host and "
-                  f"--db-size not given; assuming 16M slot (harmless over-allocation)",
-                  file=sys.stderr)
+        if db is None:
+            sys.exit(f"FATAL: {g} BAR{a.db_bar} unassigned; exact metadata required")
+        for resource in (bar0, db):
+            # Linux IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_MEM_64.
+            if resource[2] & 0x102200 != 0x102200:
+                sys.exit(f"FATAL: {g} profile requires 64-bit prefetchable memory BARs")
+        db_sz = db[1] - db[0] + 1
+        if ext_db is not None and ext_db != db_sz:
+            sys.exit(f"FATAL: {g} doorbell size assertion does not match sysfs")
+        dev = Path(SYS) / g
+        vendor = int((dev / "vendor").read_text(), 16)
+        device = int((dev / "device").read_text(), 16)
+        cls = int((dev / "class").read_text(), 16) >> 8
         info.append({"bdf": g, "base": bar0[0], "sz": bar0[1] - bar0[0] + 1,
-                     "db_sz": db_sz})
+                     "db_sz": db_sz, "vendor": vendor, "device": device, "class": cls})
     info.sort(key=lambda d: d["base"])
 
     sz = {d["sz"] for d in info}
     if len(sz) != 1:
-        sys.exit("FATAL: mixed BAR0 sizes not supported by generator (edit by hand + validate)")
+        sys.exit("FATAL: mixed BAR0 sizes not supported by generator")
     S = sz.pop()
     DB = max(d["db_sz"] for d in info if d["db_sz"]) if any(d["db_sz"] for d in info) else 0
     DB = (DB + MIB - 1) // MIB * MIB  # bridge windows are 1 MiB granular
@@ -103,7 +118,7 @@ def main():
     # hole64: smallest power-of-two block, aligned on its own size, that
     # CONTAINS the whole span (align-down can expose a tail beyond a plain
     # roundup — Set-B class spans cross alignment boundaries).
-    H = 1
+    H = 1 << 30
     while True:
         aligned = span_start // H * H
         if aligned + H >= span_end:
@@ -113,22 +128,29 @@ def main():
 
     def hx(v): return f"0x{v:x}"
 
-    print("# ============ SeaBIOS tables -> patches/seabios/*.patch ============")
-    print("# guest bus numbers: bus of GPU i = i+2 (x3130 USW sec=1, DSPs sec=2..)")
-    print("static const struct p2p_bar_id p2p_bar_ids[] = {")
-    for i, d in enumerate(info):
-        bus = i + 2
-        print(f"    {{ {bus}, 0, {hx(d['base'])}ULL }},  /* host {d['bdf']} BAR0 identity */")
-        if DB:
-            print(f"    {{ {bus}, {a.db_bar}, {hx(db_addr[i])}ULL }},  /* host {d['bdf']} doorbell (no identity needed) */")
-    print("};")
+    profile = {"version": 1, "hole_start": span_start, "hole_size": H,
+               "gpus": [{"bus": i + 2, "vendor": d["vendor"], "device": d["device"],
+                         "class": d["class"], "db_bar": a.db_bar,
+                         "bar0": d["base"], "size0": d["sz"], "doorbell": db_addr[i],
+                         "db_size": d["db_sz"], "lo": B[i], "hi": E[i]}
+                        for i, d in enumerate(info)]}
+    spec = importlib.util.spec_from_file_location("rom_profile",
+                                                 Path(__file__).with_name("compile-rom-profile.py"))
+    compiler = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compiler)
+    try:
+        compiler.parse(profile)
+        with a.profile_out.open("x") as f:
+            json.dump(profile, f, indent=2)
+            f.write("\n")
+    except (ValueError, OSError) as exc:
+        sys.exit(f"FATAL: profile rejected: {exc}")
+    print(f"# Validated firmware profile: {a.profile_out}")
+    print("# Compile this profile into src/fw/p2p-profile.h; see docs/20-build-rom.md")
+    print("# Host-specific firmware and matching QEMU arguments are required.")
+    print("# The upstream Q35 hole64-start property is read-only; firmware sets the base.")
     print()
-    print("static const struct p2p_window p2p_windows[] = {")
-    print(f"    {{ 1, {hx(span_start)}ULL, {hx(span_end-1)}ULL }},  /* switch upstream: full span */")
-    for i in range(n):
-        print(f"    {{ {i+2}, {hx(B[i])}ULL, {hx(E[i]-1)}ULL }},")
-    print("};")
-    print()
+
     print("# ============ QEMU / PVE args ============")
     devs = [
         "-device x3130-upstream,id=usw0,bus=pcie.0",
@@ -137,7 +159,7 @@ def main():
         devs.append(f"-device xio3130-downstream,id=dsp{i},bus=usw0,chassis={41+i},addr=0x{i:x}")
     for i, d in enumerate(info):
         devs.append(f"-device vfio-pci,host={d['bdf']},bus=dsp{i},rombar=0")
-    args = f"-bios {a.rom} -global q35-pcihost.pci-hole64-start={hx(span_start)} " \
+    args = f"-bios {a.rom} " \
            f"-global q35-pcihost.pci-hole64-size={hx(H)} -debugcon file:/tmp/p2p-sea.log " \
            f"-global isa-debugcon.iobase=0x402 " + " ".join(devs)
     print(args)
@@ -148,8 +170,8 @@ def main():
     print()
     print("# ============ host preflight ============")
     print("# 1) all BAR0s above must equal the identity addrs (sysfs already showed them)")
-    print("# 2) ACS: scripts/acs-clear.sh --gpus <list>  (and persist via systemd/ units)")
-    print("# 3) GPUs bound to vfio-pci (hooks/vm-guard.sh does this + safety contract)")
+    print("# 2) Verify ACS authorization and scope per docs/36-acs-policy.md")
+    print("# 3) GPUs already bound to vfio-pci; the guard never detaches host drivers")
     print("# 4) dmesg clean of PSP/microcode errors before first boot; kdb=0")
 
 if __name__ == "__main__":

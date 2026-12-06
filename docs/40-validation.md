@@ -1,8 +1,9 @@
 # 40 · Validation ladder — each rung gates the next
 
 1. **Firmware decisions** (host, after `qm start`)
-   `grep P2P /tmp/p2p-sea.log` → every identity BAR + every bridge window
-   listed, exactly the addresses from gen-vm-args. Missing/extra = stop.
+   In a fresh per-VM firmware debug log, require `PCI: P2P PASS:` and no
+   `P2P REFUSE` or `P2P DISABLED`. Compare every fixed BAR and bridge
+   window to the reviewed profile. Missing or mismatched values = stop.
 
 2. **Kernel agreement** (guest)
    `scripts/verify-identity.sh <bus:addr ...>` → resource0 == identity,

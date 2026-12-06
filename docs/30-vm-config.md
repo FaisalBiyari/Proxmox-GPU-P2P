@@ -18,18 +18,18 @@
 
 ## Generate your config (the only sanctioned way to get numbers)
 ```
-scripts/gen-vm-args.py --gpus 0000:26:00.0,... --vmid 1003
+python3 scripts/gen-vm-args.py --gpus <full-BDFs> --vmid <id> --profile-out profile.json --rom <absolute-per-VM-ROM-path>
 ```
-Outputs: ROM tables (→ 20-build), `args:` line, preflight checklist.
+Outputs: validated JSON profile (→ 20-build), `args:` line, preflight checklist.
 The generator solves the window algebra (identity containment + doorbell
 slots + disjointness) and refuses unsolvable layouts instead of booting a
 broken one.
 
 ## VM args (what the generator emits, and why each piece)
-- `-bios .../seabios-p2p.bin` — your identity ROM
-- `-global q35-pcihost.pci-hole64-start/-size` — reserve the 64-bit MMIO
-  window so SeaBIOS/the kernel treat your identity span as *their* hole;
-  values come from the generator (must cover all windows, power-of-2).
+- `-bios .../seabios-p2p-<VMID>.bin` — reviewed set-specific ROM
+- `-global q35-pcihost.pci-hole64-size` — reserve the profile aperture.
+  Firmware sets the start; upstream QEMU exposes that property as read-only.
+  Verify actual QEMU/ACPI behavior.
 - `-device x3130-upstream` + `xio3130-downstream` ×N + `vfio-pci,bus=dspN` —
   the virtual switch (theory: docs/10; chassis trap: scripts/chassis-check.sh)
 - `rombar=0` on each vfio device — VBIOS ROM BAR is noise for compute

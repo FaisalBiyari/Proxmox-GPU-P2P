@@ -1,6 +1,9 @@
 # Proxmox-GPU-P2P
 
-**Switch-local GPU peer-to-peer inside Proxmox VMs — 2× the ceiling, proven.**
+**Switch-local GPU peer-to-peer inside Proxmox VMs.**
+
+The reference lab demonstrated the mechanism; the hardened firmware revision
+is awaiting physical hardware qualification.
 
 Vanilla VFIO passthrough caps guest GPU↔GPU bandwidth at the PCIe uplink
 (hairpinning every peer TLP up to the CPU's IOMMU and back). This repo makes
@@ -56,11 +59,11 @@ unchanged or copy its addresses onto another host.
    unassigned, use the explicitly opt-in [BAR recovery procedure](docs/37-bar-recovery.md)
    before generating the map or applying ACS.
 2. **Generate your map** (host):
-   `scripts/gen-vm-args.py --gpus <bdfs> --vmid <id>`
-   → prints SeaBIOS tables + QEMU args. *Never hand-copy addresses.*
-3. **Build the ROM**: `docs/20-build-rom.md` (or CI artifact, sha256-pinned)
-   — with your tables pasted into the patch; a reference ROM is not a
-   universal image and must not be booted on unverified hardware
+   `python3 scripts/gen-vm-args.py --gpus <bdfs> --vmid <id> --profile-out profile.json --rom <absolute-per-VM-ROM-path>`
+   → validated JSON firmware profile and matching QEMU args. *Never hand-copy addresses.*
+3. **Build the ROM**: [docs/20-build-rom.md](docs/20-build-rom.md), using
+   the generated profile header. The default build is inert; CI images and
+   historical release assets are not generic deployment ROMs.
 4. **Configure ACS**: follow [docs/36-acs-policy.md](docs/36-acs-policy.md)
    for explicit bridge approval, dry-run, apply and restoration. Enable the
    boot unit only after qualification; order it after PCI rescans.

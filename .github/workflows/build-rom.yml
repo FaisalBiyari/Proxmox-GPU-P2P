@@ -1,39 +1,90 @@
 name: build-rom
-# Reproducibility proof: clean checkout of the pinned SeaBIOS commit,
-# apply our patch, build with the shipped p2p config. The resulting
-# out/bios.bin is the -bios ROM. Verified by a lab boot before each release.
+# Compile both the inert default and a synthetic enabled profile.
+# Neither CI ROM is a deployable hardware-qualified image.
 on:
   push:
-    paths: [ "patches/**", ".github/workflows/**" ]
+    paths:
+      - 'patches/**'
+      - 'scripts/compile-rom-profile.py'
+      - 'scripts/gen-vm-args.py'
+      - 'tests/test_rom_profile.py'
+      - 'tests/fixtures/synthetic-rom-profile.json'
+      - '.github/workflows/build-rom.yml'
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
   rom:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: coreboot/seabios
-          ref: b52ca86e094d19b58e2304417787e96b940e39c6   # v1.17.0 == PVE 9's seabios
+          ref: b52ca86e094d19b58e2304417787e96b940e39c6
           path: seabios
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           path: p2p
+          persist-credentials: false
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y build-essential python3 uuid-dev
-      - name: Apply identity patch
+        run: sudo apt-get update && sudo apt-get install -y build-essential python3 uuid-dev qemu-system-x86
+      - name: Validate profile compiler
+        run: python3 -m unittest discover -s p2p/tests -p test_rom_profile.py -v
+      - name: Apply exact patch
         run: |
           cd seabios
-          patch -p1 -N < ../p2p/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
-      - name: Build
+          test "$(git rev-parse HEAD)" = b52ca86e094d19b58e2304417787e96b940e39c6
+          git apply --check ../p2p/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
+          git apply ../p2p/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
+          git diff --check
+      - name: Build inert default
         run: |
+          mkdir -p artifacts
           cd seabios
           cp ../p2p/patches/seabios/seabios-p2p.config .config
-          make -j$(nproc)
-          sha256sum out/bios.bin | tee SHA256SUMS
+          make PYTHON=python3 -j1 olddefconfig
+          make PYTHON=python3 -j1 out/autoconf.h
+          make PYTHON=python3 -j1
+          test -s out/bios.bin
+          cp out/bios.bin ../artifacts/seabios-p2p-disabled.bin
+      - name: Smoke boot inert default
+        run: |
+          set +e
+          timeout 20s qemu-system-x86_64 -machine q35,accel=tcg -m 512 -nodefaults -display none -serial none -monitor none -no-reboot -bios artifacts/seabios-p2p-disabled.bin -debugcon file:artifacts/disabled.log -global isa-debugcon.iobase=0x402
+          rc=$?
+          set -e
+          test "$rc" = 0 || test "$rc" = 124
+          grep -F 'PCI: P2P DISABLED' artifacts/disabled.log
+          if grep -F 'PCI: P2P REFUSE' artifacts/disabled.log; then exit 1; fi
+      - name: Build synthetic enabled profile
+        run: |
+          python3 p2p/scripts/compile-rom-profile.py p2p/tests/fixtures/synthetic-rom-profile.json --output seabios/src/fw/p2p-profile.h
+          cd seabios
+          make PYTHON=python3 -j1 clean
+          make PYTHON=python3 -j1 olddefconfig
+          make PYTHON=python3 -j1 out/autoconf.h
+          make PYTHON=python3 -j1
+          test -s out/bios.bin
+          cp out/bios.bin ../artifacts/seabios-p2p-synthetic-test-only.bin
+      - name: Smoke test fail-closed on missing topology
+        run: |
+          set +e
+          timeout 20s qemu-system-x86_64 -machine q35,accel=tcg -cpu max,phys-bits=44 -m 512 -nodefaults -display none -serial none -monitor none -no-reboot -bios artifacts/seabios-p2p-synthetic-test-only.bin -debugcon file:artifacts/refused.log -global isa-debugcon.iobase=0x402
+          rc=$?
+          set -e
+          test "$rc" = 0 || test "$rc" = 124
+          grep -F 'PCI: P2P REFUSE:' artifacts/refused.log
+          if grep -F 'PCI: P2P PASS:' artifacts/refused.log; then exit 1; fi
+      - name: Checksums and qualification labels
+        run: |
+          cd artifacts
+          sha256sum *.bin > SHA256SUMS
+          printf '%s\n' 'CI test images only; NOT qualified for deployment. No hardware was tested.' > README.txt
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: seabios-p2p
-          path: |
-            seabios/out/bios.bin
-            seabios/SHA256SUMS
+          name: seabios-p2p-ci-test-only
+          path: artifacts/
+          if-no-files-found: warn

@@ -1,46 +1,86 @@
 # 20 · Build the identity ROM
 
-## Reproducibility facts
-- Base commit: `b52ca86e094d19b58e2304417787e96b940e39c6` (SeaBIOS v1.17.0 —
-  identical to Proxmox VE 9's shipped SeaBIOS; verified byte-identical
-  `src/fw/pciinit.c` against the PVE source package).
-- Patch: `patches/seabios/0001-*.patch` — applies with zero fuzz (CI proves
-  it on every push).
-- Config: `patches/seabios/seabios-p2p.config` (the exact config the lab ROM
-  was built with).
+## Scope
 
-## Your tables first
-Run `scripts/gen-vm-args.py` **on the host** (docs/30) → paste its two C
-tables over the example tables in the patch (or edit the patch's table
-lines; they are clearly delimited). Re-generate the diff only if you know
-what you're doing — editing the .patch's table lines directly is fine.
+Base: SeaBIOS upstream `b52ca86e094d19b58e2304417787e96b940e39c6`.
+The patch validates a host-specific profile, reserves the switch window
+in the allocator, plans other high PCI resources outside it, and reads
+back programmed BARs and bridge windows. The default ROM has identity
+placement disabled. Historical lab results are not qualification of this
+new firmware revision.
 
-## Build (any Linux box)
-```
-git clone https://github.com/coreboot/seabios && cd seabios
-git checkout b52ca86e094d19b58e2304417787e96b940e39c6
-patch -p1 < .../0001-pciinit-P2P-identity-BAR-placement.patch
-cp .../seabios-p2p.config .config
-make -j$(nproc)
-sha256sum out/bios.bin        # record it; put it in your VM's -bios path
-```
-Deps: `build-essential python3 uuid-dev` (gcc ≥ 10, any distro).
+## Generate on the actual Proxmox host
 
-## Or use the CI artifact
-Actions → `build-rom` → `seabios-p2p.zip` (binary + SHA256SUMS). Releases
-carry the same binary pinned by tag. Verify the checksum you flash:
-`sha256sum -c SHA256SUMS`.
+With the affected VMs stopped, review the host ownership and topology.
+Use assigned, verified 64-bit prefetchable BARs and exact metadata:
 
-## Deploy (Proxmox host)
+```sh
+python3 scripts/gen-vm-args.py --gpus <comma-separated-full-BDFs> \
+    --vmid <VMID> --profile-out profile.json \
+    --rom /var/lib/vz/template/qemu/seabios-p2p-<VMID>.bin
 ```
-install -m 0644 out/bios.bin /var/lib/vz/template/qemu/seabios-p2p.bin
-```
-VM `args:` must contain `-bios /var/lib/vz/template/qemu/seabios-p2p.bin`.
 
-## Sanity gate at next VM start (free, do it)
-ROM `dprintf`s every decision to the debugcon log from gen-vm-args'
-`-debugcon file:/tmp/p2p-sea.log`:
+Replace placeholders. Keep the profile, matching arguments and host GPU
+order together. Use separate profiles and ROM paths for each owner set.
+The generator has a new interface; full generator qualification is a
+separate correction. Do not guess BAR sizes or reuse another host's map.
+
+## Build
+
+Install build-essential, python3, uuid-dev and git. In a fresh directory:
+
+```sh
+git clone https://github.com/coreboot/seabios.git
+cd seabios
+git checkout --detach b52ca86e094d19b58e2304417787e96b940e39c6
+git apply --check /path/to/Proxmox-GPU-P2P/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
+git apply /path/to/Proxmox-GPU-P2P/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
+python3 /path/to/Proxmox-GPU-P2P/scripts/compile-rom-profile.py /path/to/profile.json --output src/fw/p2p-profile.h
+cp /path/to/Proxmox-GPU-P2P/patches/seabios/seabios-p2p.config .config
+make PYTHON=python3 -j1 olddefconfig
+make PYTHON=python3 -j1 out/autoconf.h
+make PYTHON=python3 -j1
+sha256sum out/bios.bin
 ```
-grep "P2P" /tmp/p2p-sea.log    # must list every identity BAR + every window
-```
-No lines = wrong ROM or patch tables didn't take effect.
+
+Do not hand-edit unified diff hunks. The compiler validates profile schema,
+range alignment, overflow, containment and overlap before emitting a
+separate header. Serial configuration and compilation address the observed
+missing output-directory failure. Save the exact profile, source, patch,
+config, toolchain versions and hash. A successful build is not proof of
+reproducibility.
+
+## Qualification
+
+CI builds both the inert default and a synthetic enabled profile, tests
+the profile compiler and boots the test images under QEMU. These artifacts
+are test-only, not deployable hardware-qualified firmware. The synthetic
+profile must never be used with real GPUs. The historical release asset
+is not a generic deployment ROM.
+
+With affected workloads stopped and console access, retain the previous
+working ROM and config for rollback. Install only a reviewed host-specific
+ROM at its unique configured path. Match the exact generated topology.
+Firmware determines the high aperture start; upstream QEMU exposes
+pci-hole64-start as read-only. Verify actual PVE/QEMU resource and ACPI
+behavior with the matching configurable pci-hole64-size.
+
+Use a fresh per-VM debugcon log (set a unique log path). Require
+`PCI: P2P PASS: fixed allocation and readback complete`, compare all
+fixed BARs and bridge windows against the profile and check for
+`P2P REFUSE` or `P2P DISABLED`. Missing PASS or a mismatch is a failed
+P2P startup. Firmware refusal halts the guest instead of falling back.
+Stop and investigate; never bypass it. Follow all steps in
+[40-validation.md](40-validation.md) before running workloads.
+
+## Limits
+
+The accepted topology is Q35 with x3130 upstream on the root bus, xio3130
+downstream ports on bus 1 slots 0..N-1, and GPU slot/function 0 on buses
+2..N+1. Extra functions and unlisted prefetch resources in the subtree
+are refused. Other root high resources must fit in the remaining
+aperture. The aperture must fit the firmware physical-address limit and
+not overlap firmware-reported RAM/reserved memory. Unsupported layouts
+require a reviewed change, not disabling checks. Firmware cannot verify
+the host physical BAR map or distinguish identical-model GPUs swapped
+on the host. Host and guest identity verification remain mandatory.
