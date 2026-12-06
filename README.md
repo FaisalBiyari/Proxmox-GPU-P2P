@@ -52,7 +52,9 @@ The scripts here are deliberately constrained; don't freelance.
    — with your tables pasted into the patch
 4. **Persist host bits**: `scripts/acs-clear.sh` + `systemd/` units
    (ordering against *any* PCI rescan unit — the trap that cost us days)
-5. **Configure the VM**: args from step 2, `hooks/vm-guard.sh` registered
+5. **Configure the VM**: args from step 2, both guard components installed and
+   registered per [docs/35-vm-guard.md](docs/35-vm-guard.md); pre-bind GPUs to
+   vfio-pci with workloads stopped
 6. **Boot & verify** (guest): `scripts/verify-identity.sh <bus:addr …>` → PASS
 7. **Prove it**: build `scripts/peer3.cu` (`hipcc`) → all pairs high &
    `wrong=0`; run `scripts/rccl-check.py` → `via P2P/IPC`

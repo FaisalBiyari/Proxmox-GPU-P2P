@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: MIT
+"""Host-independent guard regression tests. Never access real PCI devices."""
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location(
+    "vm_guard", Path(__file__).resolve().parents[1] / "hooks/vm-guard.py")
+g = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(g)
+
+A = "0000:26:00.0"
+B = "0000:76:00.0"
+CONFIG = """
+GPUS="0000:26:00.0 0000:76:00.0"
+GPU_REGEX="1002:73a1"
+SET_A="0000:26:00.0"
+SET_B="0000:76:00.0"
+OWNER_1003="SET_A"
+OWNER_1002="SET_B"
+P2P_VMIDS="1002 1003"
+"""
+
+
+class ParsingTests(unittest.TestCase):
+    def test_address_formats(self):
+        self.assertEqual(g.normalize_bdf("26:00.0"), A)
+        self.assertEqual(g.normalize_bdf("0000:AB:1F.7"), "0000:ab:1f.7")
+        self.assertEqual(g.normalize_bdf("26:00"), "0000:26:00")
+        self.assertEqual(g.normalize_bdf("0001:26:00.0"), "0001:26:00.0")
+        for value in ("26:20.0", "26:00.8", "bad", "../26:00.0"):
+            with self.subTest(value=value), self.assertRaises(g.Refuse):
+                g.normalize_bdf(value)
+
+    def test_native_and_raw_claims(self):
+        text = ('hostpci0: host=26:00.0;76:00.0,pcie=1\n'
+                'hostpci1: 26:00,pcie=1\n'
+                'args: -device x3130-upstream,id=usw0 -device "vfio-pci,host=26:00.0,bus=dsp0"\n')
+        self.assertEqual(g.config_refs(text), {A, B, "0000:26:00"})
+
+    def test_raw_json(self):
+        self.assertEqual(g.arg_refs(["-device", '{"driver":"vfio-pci","host":"26:00.0"}']), {A})
+
+    def test_unsupported_assignments_refuse(self):
+        for value in ("hostpci0: mapping=foo,pcie=1",
+                      "hostpci0: 26:00.0,mdev=foo",
+                      "args: -device vfio-pci,sysfsdev=/sys/devices/foo",
+                      "args: -device vfio-pci,host=26:00.0,host=76:00.0",
+                      "args: -readconfig /tmp/other.cfg",
+                      "args: -set device.gpu.host=26:00.0",
+                      "args: -device"):
+            with self.subTest(value=value), self.assertRaises(g.Refuse):
+                g.config_refs(value)
+
+    def test_literal_config_only(self):
+        for text in ('GPUS="$(id)"', 'GPUS="a"; id', 'GPUS=a\nGPUS=b', 'source /tmp/a'):
+            with self.subTest(text=text), self.assertRaises(g.Refuse):
+                g.read_config(text)
+
+    def test_ownership(self):
+        owners, slots, _ = g.ownership(g.read_config(CONFIG))
+        self.assertEqual(owners, {A: "1003", B: "1002"})
+        self.assertEqual(g.validate_claims("1003", {"0000:26:00", A}, slots), {"0000:26:00"})
+        for bad in ({B}, {"0000:76:00"}, {"0000:76:00.1"}):
+            with self.assertRaises(g.Refuse):
+                g.validate_claims("1003", bad, slots)
+        with self.assertRaises(g.Refuse):
+            g.validate_claims("999", {A}, slots)
+
+    def test_invalid_ownership(self):
+        changes = [
+            {"P2P_VMIDS": "1003"},
+            {"OWNER_1002": "SET_A"},
+            {"SET_B": A},
+            {"SET_B": B + " " + B},
+            {"GPUS": A},
+            {"SET_B": "0000:26:00.1", "GPUS": A + " 0000:26:00.1"},
+        ]
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(g.Refuse):
+                g.ownership({**g.read_config(CONFIG), **change})
+
+
+class HostTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.pci = root / "pci"
+        self.conf = root / "qemu-server"
+        self.pid = root / "pids"
+        self.proc = root / "proc"
+        self.physical = root / "devices"
+        for p in (self.pci, self.conf, self.pid, self.proc, self.physical):
+            p.mkdir()
+        self.data = g.read_config(CONFIG)
+        self.paths = {}
+        for addr, bridge in ((A, "0000:01:00.0"), (B, "0000:02:00.0")):
+            d = self.physical / bridge / addr
+            d.mkdir(parents=True)
+            (self.pci / addr).symlink_to(d)
+            (d / "vendor").write_text("0x1002\n")
+            (d / "device").write_text("0x73a1\n")
+            (d / "resource").write_text("0xc0000000000 0xc07ffffffff 0x2200\n")
+            (d / "reset_method").write_text("\n")
+            (d / "driver").symlink_to("/sys/bus/pci/drivers/vfio-pci")
+            self.paths[addr] = d
+        self.views = {}
+        self.states = {}
+        self.calls = []
+        self.fail_acs = False
+        self.set_vm("1003", A)
+        self.set_vm("1002", B)
+
+    def set_vm(self, vmid, address, state="stopped"):
+        (self.conf / (vmid + ".conf")).touch()
+        value = f"args: -device vfio-pci,host={address},bus=dsp0\n" if address else "name: vm\n"
+        self.views[vmid] = [value, value]
+        self.states[vmid] = state
+
+    def running(self, vmid, address):
+        self.states[vmid] = "running"
+        (self.pid / (vmid + ".pid")).write_text("42")
+        (self.proc / "42").mkdir(exist_ok=True)
+        (self.proc / "42" / "cmdline").write_bytes(
+            ("\0".join(["/usr/bin/kvm", "-id", vmid,
+                        "-device", f"vfio-pci,host={address}"]) + "\0").encode())
+
+    def runner(self, argv):
+        self.calls.append(argv)
+        if argv[0] == g.ACS:
+            if self.fail_acs:
+                raise subprocess.CalledProcessError(1, argv)
+            return "ACS OK\n"
+        if argv[1] == "config":
+            return self.views[argv[2]][0 if "--current" in argv else 1]
+        if argv[1] == "status":
+            state = self.states[argv[2]]
+            if state == "error":
+                raise subprocess.CalledProcessError(1, argv)
+            return f"status: {state}\n"
+        raise AssertionError(argv)
+
+    def guard(self, vmid="1003"):
+        return g.guard(vmid, self.data, self.pci, self.conf, self.pid, self.proc, self.runner)
+
+    def assert_no_acs(self):
+        self.assertFalse(any(x[0] == g.ACS for x in self.calls))
+
+    def test_disjoint_running_sets(self):
+        self.running("1002", B)
+        self.guard()
+        self.assertIn([g.ACS, "--gpus", A], self.calls)
+
+    def test_other_set_can_start(self):
+        self.running("1003", A)
+        self.guard("1002")
+        self.assertIn([g.ACS, "--gpus", B], self.calls)
+
+    def test_stopped_conflict_refused_before_start_race(self):
+        self.set_vm("1002", A)
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_unregistered_claim_refused_even_when_stopped(self):
+        self.set_vm("999", A)
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_unregistered_vm_cannot_start(self):
+        self.set_vm("999", A)
+        with self.assertRaises(g.Refuse):
+            self.guard("999")
+        self.assert_no_acs()
+
+    def test_live_conflict_hidden_by_changed_config(self):
+        self.running("1002", A)
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_status_error_propagates(self):
+        self.states["1002"] = "error"
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_missing_live_pid_refused(self):
+        self.states["1002"] = "running"
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_pending_conflict_refused(self):
+        self.views["1002"][1] = f"hostpci0: {A}\n"
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_own_current_pending_disagree(self):
+        self.views["1003"][1] = "name: vm\n"
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_registered_empty_claim_refused(self):
+        self.set_vm("1003", None)
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_non_p2p_vm_noop(self):
+        self.set_vm("999", None)
+        self.guard("999")
+        self.assert_no_acs()
+
+    def test_unassigned_zero_padded_bar_refused(self):
+        (self.paths[A] / "resource").write_text("0x0000000000000000 0x0000000000000000 0x2200\n")
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_identity_mismatch(self):
+        (self.paths[A] / "device").write_text("0x1234")
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_reset_method_refused(self):
+        (self.paths[A] / "reset_method").write_text("flr bus\n")
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_legacy_reset_indicator_refused(self):
+        (self.paths[A] / "reset_available").write_text("bus\n")
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_reset_without_method_refused(self):
+        (self.paths[A] / "reset_method").unlink()
+        (self.paths[A] / "reset").touch()
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_no_reset_interface(self):
+        (self.paths[A] / "reset_method").unlink()
+        self.guard()
+        self.assertIn([g.ACS, "--gpus", A], self.calls)
+
+    def test_host_driver_refused_without_unbinding(self):
+        link = self.paths[A] / "driver"
+        link.unlink()
+        link.symlink_to("/sys/bus/pci/drivers/amdgpu")
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assertEqual(link.readlink().name, "amdgpu")
+        self.assert_no_acs()
+
+    def test_missing_gpu_refused(self):
+        (self.pci / A).unlink()
+        with self.assertRaises((g.Refuse, OSError)):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_shared_bridge_refused(self):
+        (self.pci / B).unlink()
+        sibling = self.paths[A].parent / B
+        sibling.mkdir()
+        (self.pci / B).symlink_to(sibling)
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_all_functions_requires_safe_sibling(self):
+        aux = self.paths[A].parent / "0000:26:00.1"
+        aux.mkdir()
+        (self.pci / aux.name).symlink_to(aux)
+        (aux / "vendor").write_text("0x1002\n")
+        (aux / "device").write_text("0xab28\n")
+        (aux / "driver").symlink_to("/sys/bus/pci/drivers/amdgpu")
+        self.set_vm("1003", None)
+        self.views["1003"] = ["hostpci0: 26:00,pcie=1\n"] * 2
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_acs_failure_propagates(self):
+        self.fail_acs = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.guard()
+
+
+if __name__ == "__main__":
+    unittest.main()

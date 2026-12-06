@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Fail-closed, host-local pre-start guard for explicitly assigned GPU sets.
+
+No GPU configuration-space writes, resets or host driver unbinds are performed.
+The only mutation is the separately installed ACS helper, scoped to this VM.
+This is an administrative safety check, not an isolation/security boundary.
+"""
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import time
+
+CONF = Path("/etc/gpu-p2p.conf")
+PCI = Path("/sys/bus/pci/devices")
+VM_CONFIGS = Path("/etc/pve/qemu-server")
+PID_DIR = Path("/run/qemu-server")
+PROC = Path("/proc")
+LOCK = Path("/run/lock/proxmox-gpu-p2p.guard.lock")
+QM = "/usr/sbin/qm"
+ACS = "/usr/local/sbin/acs-clear.sh"
+BDF = re.compile(r"(?:(?P<domain>[0-9a-f]{4}):)?(?P<bus>[0-9a-f]{2}):(?P<slot>[0-9a-f]{2})(?:\.(?P<func>[0-7]))?", re.I)
+VMID = re.compile(r"[1-9][0-9]{2,8}")
+
+
+class Refuse(RuntimeError):
+    """A safety requirement could not be established."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refuse(message)
+
+
+def normalize_bdf(value, require_function=False):
+    m = BDF.fullmatch(value)
+    require(m is not None, f"unsupported PCI address: {value!r}")
+    require(int(m["slot"], 16) < 32, f"invalid PCI slot: {value!r}")
+    require(not require_function or m["func"] is not None,
+            f"configured GPU must include function: {value!r}")
+    base = f'{m["domain"] or "0000"}:{m["bus"]}:{m["slot"]}'.lower()
+    return base + (f'.{m["func"]}' if m["func"] is not None else "")
+
+
+def slot_of(address):
+    return address.split(".", 1)[0]
+
+
+def read_config(text):
+    """Read only literal NAME=value assignments; never execute shell code."""
+    data = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.fullmatch(r"([A-Z][A-Z0-9_]*)\s*=(.*)", line)
+        require(m is not None, f"invalid configuration at line {number}")
+        name, raw = m.groups()
+        require(name not in data, f"duplicate configuration key {name}")
+        # This file is also sourced by the legacy host helpers. Require a
+        # literal shell-compatible subset (no expansions or shell operators).
+        require(not any(c in raw for c in ("$", "\x60", "\\", ";", "<", ">", "&")),
+                f"non-literal configuration value for {name}")
+        tokens = shlex.split(raw, comments=True, posix=True)
+        require(len(tokens) <= 1, f"quote the value of {name}")
+        data[name] = tokens[0] if tokens else ""
+    return data
+
+
+def gpu_list(value):
+    addresses = [normalize_bdf(x, True) for x in value.split()]
+    require(len(addresses) == len(set(addresses)), "duplicate GPU in configuration")
+    return set(addresses)
+
+
+def ownership(data):
+    require("GPUS" in data and "P2P_VMIDS" in data and "GPU_REGEX" in data,
+            "GPUS, P2P_VMIDS and GPU_REGEX are required")
+    gpus = gpu_list(data["GPUS"])
+    vmids = data["P2P_VMIDS"].split()
+    require(all(VMID.fullmatch(v) for v in vmids) and len(vmids) == len(set(vmids)),
+            "invalid or duplicate P2P_VMIDS")
+    require(bool(gpus) == bool(vmids), "GPUS and P2P_VMIDS must both be configured")
+    sets = {k: gpu_list(v) for k, v in data.items()
+            if re.fullmatch(r"SET_[A-Z0-9_]+", k)}
+    declared = {k[6:]: v for k, v in data.items() if k.startswith("OWNER_")}
+    require(set(declared) == set(vmids), "OWNER declarations must match P2P_VMIDS exactly")
+    require(set(declared.values()) == set(sets), "every GPU set must have exactly one owner")
+    require(len(set(declared.values())) == len(vmids), "GPU set has multiple owners")
+    owners = {}
+    slots = {}
+    for vmid, name in declared.items():
+        require(name in sets and bool(sets[name]), f"empty or undefined set for VM {vmid}")
+        for gpu in sets[name]:
+            require(gpu not in owners, f"GPU {gpu} appears in multiple sets")
+            slot = slot_of(gpu)
+            require(slot not in slots or slots[slot] == vmid,
+                    f"PCI slot {slot} is split between owners")
+            owners[gpu] = vmid
+            slots[slot] = vmid
+    require(set(owners) == gpus, "GPU sets must partition GPUS exactly")
+    require(not gpus or bool(data["GPU_REGEX"]), "GPU_REGEX must not be empty")
+    return owners, slots, re.compile(data["GPU_REGEX"], re.I)
+
+
+def hostpci_refs(value):
+    fields = value.split(",")
+    props = {}
+    for i, field in enumerate(fields):
+        if "=" in field:
+            key, val = field.split("=", 1)
+        elif i == 0:
+            key, val = "host", field
+        else:
+            raise Refuse("unrecognized hostpci field")
+        require(key not in props, f"duplicate hostpci property {key}")
+        props[key] = val
+    require("mapping" not in props and "mdev" not in props,
+            "PCI resource mappings and mediated devices are not supported by this guard")
+    require(bool(props.get("host")), "hostpci has no explicit PCI address")
+    return {normalize_bdf(x) for x in props["host"].split(";")}
+
+
+def device_refs(value):
+    if value.startswith("{"):
+        props = json.loads(value)
+        require(isinstance(props, dict), "invalid QEMU device object")
+        driver = props.get("driver", "")
+    else:
+        fields = value.split(",")
+        driver = fields[0].removeprefix("driver=")
+        props = {}
+        # Ignore non-VFIO device properties, which may contain escaped commas.
+        if not (driver.startswith("vfio") or driver == "pci-assign"):
+            return set()
+        for field in fields[1:]:
+            key, sep, val = field.partition("=")
+            require(bool(sep) and key not in props, "invalid or duplicate VFIO property")
+            props[key] = val
+    require(isinstance(driver, str), "invalid QEMU device driver")
+    if not (driver.startswith("vfio") or driver == "pci-assign"):
+        return set()
+    require(driver == "vfio-pci", f"unsupported passthrough driver {driver}")
+    require(isinstance(props.get("host"), str) and not
+            any(k in props for k in ("sysfsdev", "fd", "iommufdfd")),
+            "VFIO device must specify an explicit host PCI address")
+    return {normalize_bdf(props["host"])}
+
+
+def arg_refs(argv, live=False):
+    refs = set()
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        opt, sep, value = arg.partition("=")
+        if opt not in ("-device", "-readconfig", "-set", "-pcidevice"):
+            continue
+        if not sep:
+            require(i < len(argv), f"missing argument for {opt}")
+            value = argv[i]
+            i += 1
+        if opt == "-device":
+            refs.update(device_refs(value))
+        elif opt == "-readconfig":
+            # PVE itself may load its packaged q35 configuration in the
+            # live command. User-supplied QEMU configuration is not parsed.
+            require(live and Path(value).parent == Path("/usr/share/qemu-server")
+                    and value.endswith(".cfg"), "custom QEMU -readconfig is unsupported")
+        elif opt == "-set":
+            require(live and not value.startswith("device."),
+                    "custom QEMU -set may hide or alter device assignments")
+        else:
+            raise Refuse("legacy QEMU -pcidevice is unsupported")
+    return refs
+
+
+def config_refs(text):
+    refs = set()
+    seen = set()
+    for line in text.splitlines():
+        m = re.match(r"^\s*(hostpci[0-9]+|args)\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        key, value = m.groups()
+        require(key not in seen, f"duplicate VM configuration field {key}")
+        seen.add(key)
+        if key == "args":
+            refs.update(arg_refs(shlex.split(value)))
+        else:
+            refs.update(hostpci_refs(value))
+    return refs
+
+
+def validate_claims(vmid, refs, slots):
+    managed = {slot_of(x) for x in refs if slot_of(x) in slots}
+    for slot in sorted(managed):
+        require(slots[slot] == vmid,
+                f"VM {vmid} claims reserved PCI slot {slot}, owned by VM {slots[slot]}")
+    return managed
+
+
+def run(argv):
+    # Check exit codes and use bounded commands. In particular, a failed
+    # qm status/config or ACS helper must never turn into a successful start.
+    result = subprocess.run(argv, check=True, capture_output=True, text=True,
+                            timeout=30, env={**os.environ, "LC_ALL": "C"})
+    if result.stderr:
+        print(result.stderr.rstrip(), file=sys.stderr)
+    return result.stdout
+
+
+def vm_refs(vmid, runner):
+    current = config_refs(runner([QM, "config", vmid, "--current", "1"]))
+    pending = config_refs(runner([QM, "config", vmid]))
+    return current, pending
+
+
+def live_refs(vmid, runner, pid_dir, proc):
+    output = runner([QM, "status", vmid])
+    states = re.findall(r"^status:\s*(\S+)\s*$", output, re.M)
+    require(len(states) == 1 and states[0] in ("running", "stopped"),
+            f"cannot establish VM {vmid} status")
+    pidfile = pid_dir / f"{vmid}.pid"
+    try:
+        pid = pidfile.read_text().strip()
+    except FileNotFoundError:
+        require(states[0] == "stopped", f"running VM {vmid} has no PID file")
+        return set()
+    require(re.fullmatch(r"[1-9][0-9]*", pid), f"invalid PID for VM {vmid}")
+    argv = (proc / pid / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+    require(any(argv[i:i+2] == ["-id", vmid] for i in range(len(argv))),
+            f"cannot identify live QEMU process for VM {vmid}")
+    return arg_refs(argv, live=True)
+
+
+def optional_text(path):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def check_device(pci, address, gpu_pattern=None):
+    d = pci / address
+    require(d.is_dir(), f"PCI device {address} is absent")
+    vendor, device = (d / "vendor").read_text().strip(), (d / "device").read_text().strip()
+    require(re.fullmatch(r"0x[0-9a-fA-F]{4}", vendor) and
+            re.fullmatch(r"0x[0-9a-fA-F]{4}", device) and
+            vendor.lower() != "0xffff" and device.lower() != "0xffff",
+            f"{address}: invalid PCI identity")
+    if gpu_pattern is not None:
+        require(gpu_pattern.fullmatch(vendor[2:] + ":" + device[2:]),
+                f"{address}: PCI identity does not match GPU_REGEX")
+        lo, hi, flags = map(lambda s: int(s, 16), (d / "resource").read_text().splitlines()[0].split())
+        require(lo > 0 and hi >= lo and flags & 0x200 and not flags & 0x30000000,
+                f"{address}: BAR0 is not assigned as enabled memory")
+    methods = optional_text(d / "reset_method")
+    legacy = optional_text(d / "reset_available")
+    require(not methods and not legacy,
+            f"{address}: reset methods enabled ({methods or legacy}); refusing to start")
+    if methods is None:
+        try:
+            (d / "reset").stat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise Refuse(f"{address}: reset exposed without readable reset_method")
+    # Do not detach an in-use amdgpu/other host device or probe a new driver.
+    # Provisioning is an explicit administrator operation, while VMs are off.
+    try:
+        driver = Path(os.readlink(d / "driver")).name
+    except FileNotFoundError:
+        driver = "unbound"
+    require(driver == "vfio-pci",
+            f"{address}: driver is {driver}; pre-bind to vfio-pci with workloads stopped")
+
+
+def expand_managed(pci, refs, slots):
+    functions = set()
+    for ref in refs:
+        if slot_of(ref) not in slots:
+            continue
+        if "." in ref:
+            functions.add(ref)
+        else:
+            found = {p.name for p in pci.glob(ref + ".*") if p.is_dir()}
+            require(bool(found), f"PCI slot {ref} is absent")
+            functions.update(normalize_bdf(x, True) for x in found)
+    return functions
+
+
+def check_separate_chains(pci, owners):
+    # The current ACS helper walks every upstream bridge. Disjoint GPU
+    # addresses alone are insufficient if two sets share any such bridge.
+    if len(set(owners.values())) < 2:
+        return
+    bridges = {}
+    for gpu, owner in sorted(owners.items()):
+        physical = (pci / gpu).resolve(strict=True)
+        chain = [p.name for p in physical.parents if BDF.fullmatch(p.name)]
+        require(bool(chain), f"cannot establish upstream PCI chain for {gpu}")
+        for b in chain:
+            require(b not in bridges or bridges[b] == owner,
+                    f"GPU sets share upstream bridge {b}; ACS changes cannot be isolated")
+            bridges[b] = owner
+
+
+def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC, runner=run):
+    owners, slots, pattern = ownership(data)
+    current, pending = vm_refs(vmid, runner)
+    validate_claims(vmid, current | pending, slots)
+    # Pending changes may be applied by Proxmox after pre-start. Do not
+    # proceed if the protected device assignment differs between views.
+    relevant = lambda refs: {x for x in refs if slot_of(x) in slots}
+    current_functions = expand_managed(pci, relevant(current), slots)
+    pending_functions = expand_managed(pci, relevant(pending), slots)
+    require(current_functions == pending_functions,
+            "current and pending managed PCI assignments differ; resolve them offline")
+    if not current_functions:
+        require(vmid not in owners.values(), f"registered VM {vmid} claims no managed GPU")
+        print(f"gpu-p2p-guard: VM {vmid} has no managed GPUs; no changes")
+        return
+    claimed = current_functions & set(owners)
+    require(bool(claimed), "managed auxiliary PCI function claimed without its configured GPU")
+    # Reserve each configured slot to a single owner even when that owner
+    # is stopped. This removes the check-running/start race between
+    # cooperating VMs without holding a lock for their whole lifetime.
+    ids = sorted(p.stem for p in config_dir.iterdir()
+                 if p.suffix == ".conf" and VMID.fullmatch(p.stem))
+    require(vmid in ids, f"VM {vmid} is not in the local PVE inventory")
+    for other in ids:
+        if other == vmid:
+            continue
+        before, after = vm_refs(other, runner)
+        validate_claims(other, before | after, slots)
+        # A running QEMU may retain devices removed from its current config.
+        validate_claims(other, live_refs(other, runner, pid_dir, proc), slots)
+    check_separate_chains(pci, owners)
+    for function in sorted(current_functions):
+        check_device(pci, function, pattern if function in owners else None)
+    # Do not call the fleet-wide --from-conf helper on each VM start.
+    output = runner([ACS, "--gpus", ",".join(sorted(claimed))])
+    if output:
+        print(output.rstrip())
+    print(f"gpu-p2p-guard: VM {vmid} PASSED: {', '.join(sorted(claimed))}")
+
+
+def secure_open(path, flags, mode=0o600):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                f"{path}: must be a root-owned regular file, not group/world writable")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def host_lock(path=LOCK, timeout=60):
+    fd = secure_open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < deadline, "timed out acquiring host GPU guard lock")
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    require(len(argv) == 2 and VMID.fullmatch(argv[0]), "expected valid VMID and hook phase")
+    if argv[1] != "pre-start":
+        return 0
+    require(os.geteuid() == 0, "pre-start guard requires root")
+    with host_lock():
+        with os.fdopen(secure_open(CONF, os.O_RDONLY), "r") as f:
+            data = read_config(f.read())
+        guard(argv[0], data)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (Refuse, OSError, ValueError, IndexError, subprocess.SubprocessError, re.error) as exc:
+        print(f"gpu-p2p-guard: REFUSE: {exc}", file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            print(exc.stderr.rstrip(), file=sys.stderr)
+        sys.exit(1)

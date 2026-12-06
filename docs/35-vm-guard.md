@@ -1,0 +1,95 @@
+# 35 · VM ownership and pre-start guard
+
+The guard is a host-local administrative interlock for trusted Proxmox hosts,
+not a security boundary. GPU sets may run simultaneously when each PCI slot
+has a unique owner and their physical upstream bridge chains are disjoint.
+The guard does not require other correctly assigned VMs to be stopped.
+
+## Configuration and migration
+
+Use a root-owned regular /etc/gpu-p2p.conf (mode 0600 or 0644, not writable
+by group/others). The guard reads literal shell-compatible assignments; it
+does not execute or expand shell expressions. GPUS must be the exact union
+of non-overlapping SET_* lists. Each set must have one OWNER_<VMID>, and
+P2P_VMIDS must list exactly those owners. Use full domain:bus:slot.function
+addresses for configuration. GPU_REGEX is matched against the sysfs
+vendor:device ID for each configured GPU that is being started.
+
+The existing two-set lab example keeps its same GPU addresses and owners.
+Separate PCI functions in the same slot may not be assigned to different
+VMs. The current guard accepts explicit native hostpci BDF lists (including
+short addresses, semicolon lists and all-functions slots), and raw QEMU
+-device vfio-pci,host=... arguments for ownership discovery. The supported
+identity-ROM deployment still uses the generated raw QEMU topology; native
+hostpci preparation and its reset behavior are not qualified by this check.
+Unresolved PCI mappings, mediated devices, custom QEMU -readconfig/-set
+arguments and indirect VFIO assignments are refused rather than ignored.
+All local VM configurations must be readable, including current and pending
+views. A conflicting reservation is refused even if the other VM is stopped.
+Do not change the ownership registry or device assignments while affected
+VMs are active or starting.
+
+The guard now requires the relevant GPU functions to be already bound to
+vfio-pci. Do not detach a host GPU driver from an active workload. Arrange
+VFIO binding while all affected workloads are stopped. The guard never
+unbinds a driver, resets a GPU, or disables reset methods.
+
+Linux reset_method is the standard interface. A nonempty value (or nonempty
+legacy reset_available, if present) is refused. If reset_method is absent,
+the reset attribute must also be absent. Missing/read-error conditions
+elsewhere fail closed. This is a conservative preflight, NOT proof that
+QEMU/VFIO/PVE cannot perform other reset operations. If your previously working
+host is refused, record its actual reset interfaces and driver state and stop;
+do not blindly disable reset methods or bypass the check.
+
+## Install on Proxmox
+
+Stop the affected VMs before replacing the hook. Back up the old hook and
+configuration. From the repository root, as root, install:
+
+```sh
+install -d -m 0755 /var/lib/vz/snippets
+install -o root -g root -m 0755 hooks/vm-guard.py /usr/local/sbin/gpu-p2p-vm-guard.py
+install -o root -g root -m 0755 hooks/vm-guard.sh /var/lib/vz/snippets/vm-guard.sh
+install -o root -g root -m 0755 scripts/acs-clear.sh /usr/local/sbin/acs-clear.sh
+qm set <VMID> --hookscript local:snippets/vm-guard.sh
+```
+
+Replace <VMID> with the configured ID; repeat for every managed VM. The storage
+must allow snippets; adapt the path/volume ID to the actual snippets storage.
+The commands assume Python 3.9+ (as available on the supported PVE platform),
+and that /etc/gpu-p2p.conf is already installed and reviewed. Install both hook
+files together. Do not manually invoke pre-start on a running VM.
+
+## Behavior and boundaries
+
+The hook holds a host-wide exclusive lock during pre-start validation and the
+ACS operation. The lock is released before QEMU starts; exclusive, static
+ownership removes the race among cooperating VM starts without preventing
+separate sets from running concurrently. Current and pending configuration
+claims are checked for all local VMs, and live QEMU command lines are inspected
+for devices retained after configuration edits. Failure to read the inventory,
+status or a running process is a refusal. The ACS helper receives only this
+VM's claimed configured GPUs, not the whole fleet; a shared upstream bridge
+between configured sets is conservatively refused with the current helper.
+ACS register readback/allowlisting and rescan safety are separate work.
+
+Register the hook on every VM that can claim these reserved PCI devices, and
+do not use PCI hotplug, unguarded QEMU invocations, configuration changes
+during starts or cluster migration/HA to evade the ownership policy. A hook
+cannot enforce policy on an unhooked VM or protect against a privileged
+administrator. Host-local locks do not coordinate different hosts.
+The hook does not certify DMA isolation, firmware correctness, or live
+hardware safety. See [90-safety.md](90-safety.md).
+
+## Validate without hardware
+
+```sh
+bash -n hooks/vm-guard.sh
+python3 -m unittest discover -s tests -p test_vm_guard.py -v
+```
+
+The tests use a temporary simulated PCI tree and mocked Proxmox/ACS commands.
+They do not access actual PCI registers or alter a running VM. Actual hardware
+qualification still requires idle GPUs, out-of-band recovery access and the
+validation ladder in [40-validation.md](40-validation.md).

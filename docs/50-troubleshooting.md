@@ -22,14 +22,16 @@
 - **`xio3130-upstream: not a valid device model name`** → it's
   `x3130-upstream` (upstream port) + `xio3130-downstream`. Typo tax.
 - **VM starts but GPU count < expected** → one device already claimed
-  (other VM / host driver). Guard hook refuses this; check `qm status` for
-  the other P2P VMID + host `lsmod`.
+  (other VM / host driver). The registered guard checks exclusive ownership,
+  live QEMU claims and existing vfio-pci binding; see docs/35-vm-guard.md.
+  Do not manually detach or reset an in-use GPU.
 - **Hook refuses a VM claiming GPUs it doesn't have in its config**
   → check for a stale/ghost `hostpci*` block: the generated file under
   /etc/pve may disagree with the API view after concurrent GUI/API edits
   (`qm config` vs `grep -n hostpci /etc/pve/qemu-server/<vmid>.conf`).
-  Fix: delete the ghost lines by editing the file directly (writing /etc/pve
-  IS the API) and re-check both views agree.
+  Resolve the discrepancy while the VM is stopped using the supported qm
+  configuration interface, then compare `qm config <vmid> --current 1` and
+  `qm config <vmid>`. Do not edit a live VM configuration to bypass the guard.
 - **All fast but output garbage** (`wrong>0`) → identity table shifted a
   slot (bus numbering ≠ what ROM assumed — `lspci -t` the guest FIRST).
 - **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;

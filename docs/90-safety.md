@@ -7,9 +7,15 @@
    out`. A **warm reboot does not heal it** — full chassis power-cycle
    (SMC off/on) is required. Some GPUs did not come back from repeated
    experiments at all (parked permanently).
-2. **No Secondary Bus Resets (SBR/FLR) on GPUs whose `reset_available` is
-   empty** — `hooks/vm-guard.sh` fails closed on exactly this.
-3. **One VM per GPU set, always.** vfio has no sharing. The guard enforces.
+2. **Do not reset affected GPUs.** The guard refuses enabled Linux
+   `reset_method` entries, ambiguous reset interfaces, and nonempty legacy
+   `reset_available` (if present). It requires existing vfio-pci binding and
+   never unbinds host drivers or changes reset settings. This is not a guarantee
+   against resets by QEMU/VFIO/PVE.
+3. **One owner per GPU set/PCI slot, always.** Separate sets may run concurrently
+   only with disjoint upstream bridge chains. Register the guard on every VM
+   that can claim reserved devices, and do not change ownership while starting
+   or running VMs. See [35-vm-guard.md](35-vm-guard.md) for scope and limits.
 4. **Every host reboot**: re-run `scripts/acs-clear.sh` (or your unit) and
    confirm `0x0001` before trusting benchmarks; platform events re-latch ACS
    at unpredictable times. A stale ACS costs ~60 % bandwidth *silently*.

@@ -33,6 +33,13 @@ broken one.
 - `-debugcon file:/tmp/p2p-sea.log -global isa-debugcon.iobase=0x402` —
   ROM decision log; the cheapest verification you will ever get.
 
+## Ownership guard (before starting a VM)
+Install and register both hook components according to [35-vm-guard.md](35-vm-guard.md).
+Configure a unique owner per GPU set and pre-bind the GPU functions to vfio-pci
+with workloads stopped. The guard refuses unsafe or ambiguous starts; it does
+not detach host drivers automatically. The generated raw QEMU topology is the
+qualified deployment shape; native PCI mappings/hotplug are not qualified.
+
 ## Guest
 - Linux with amdgpu; `scripts/verify-identity.sh` must PASS before anything.
 - For RCCL/vLLM: ROCm stack as usual; no special env beyond

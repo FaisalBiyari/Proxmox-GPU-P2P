@@ -1,0 +1,31 @@
+name: test-vm-guard
+on:
+  push:
+    paths:
+      - 'hooks/**'
+      - 'tests/test_vm_guard.py'
+      - 'etc/gpu-p2p.conf'
+      - '.github/workflows/test-vm-guard.yml'
+  pull_request:
+    paths:
+      - 'hooks/**'
+      - 'tests/test_vm_guard.py'
+      - 'etc/gpu-p2p.conf'
+      - '.github/workflows/test-vm-guard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Syntax checks
+        run: |
+          bash -n hooks/vm-guard.sh
+          python3 -m py_compile hooks/vm-guard.py tests/test_vm_guard.py
+      - name: Mock PCI and Proxmox regression tests
+        run: python3 -m unittest discover -s tests -p test_vm_guard.py -v
