@@ -103,7 +103,11 @@ power cycle) and verify platform isolation independently.
 After verified manual application, install and enable the systemd unit.
 Order after PCI rescan services and pve-cluster.service, before
 pve-guests.service. The pre-start hook rechecks ACS; ordering alone does
-not propagate failures. Stopping the unit does not automatically restore
+not propagate failures. When optional BAR recovery is enabled, ACS apply
+requires its boot/config readiness and current BAR0 map. An incomplete PCI
+recovery marker blocks apply/restore. Restore recorded ACS state before
+intentional PCI removal; see [37-bar-recovery.md](37-bar-recovery.md).
+Stopping the unit does not automatically restore
 ACS because affected VMs may still be running.
 
 ## Testing

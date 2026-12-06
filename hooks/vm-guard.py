@@ -8,6 +8,7 @@ This is an administrative safety check, not an isolation/security boundary.
 """
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,9 @@ VM_CONFIGS = Path("/etc/pve/qemu-server")
 PID_DIR = Path("/run/qemu-server")
 PROC = Path("/proc")
 LOCK = Path("/run/lock/proxmox-gpu-p2p.guard.lock")
+RESCAN_STATE = Path("/run/proxmox-gpu-p2p")
+RESCAN_PENDING = "rescan-recovery.json"
+RESCAN_READY = "rescan-ready.json"
 QM = "/usr/sbin/qm"
 ACS = "/usr/local/sbin/acs-clear.sh"
 BDF = re.compile(r"(?:(?P<domain>[0-9a-f]{4}):)?(?P<bus>[0-9a-f]{2}):(?P<slot>[0-9a-f]{2})(?:\.(?P<func>[0-7]))?", re.I)
@@ -314,6 +318,81 @@ def check_separate_chains(pci, owners):
             bridges[b] = owner
 
 
+def boot_id():
+    value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value),
+            "cannot establish boot ID")
+    return value
+
+
+def rescan_fingerprint(data):
+    relevant = {k: v for k, v in data.items()
+                if k in ("GPUS", "GPU_REGEX", "P2P_VMIDS", "BAR0_SIZE_STR")
+                or k.startswith(("BAR_RESCAN_", "OWNER_", "SET_"))}
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def rescan_directory(state):
+    try:
+        s = state.lstat()
+    except FileNotFoundError:
+        return False
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o077,
+            f"{state}: expected root-owned private directory")
+    return True
+
+
+def require_no_rescan_failure(state=RESCAN_STATE):
+    if rescan_directory(state):
+        try:
+            (state / RESCAN_PENDING).lstat()
+        except FileNotFoundError:
+            return
+        raise Refuse(f"incomplete PCI recovery; retain {state / RESCAN_PENDING} and recover offline")
+
+
+def require_rescan_ready(data, pci=PCI, state=RESCAN_STATE):
+    require_no_rescan_failure(state)
+    enabled = data.get("BAR_RESCAN_ENABLED", "NO")
+    require(enabled in ("YES", "NO"), "invalid BAR_RESCAN_ENABLED")
+    if enabled == "NO":
+        return
+    try:
+        with os.fdopen(secure_open(state / RESCAN_READY, os.O_RDONLY)) as f:
+            ready = json.load(f)
+    except FileNotFoundError as exc:
+        raise Refuse("enabled BAR recovery has not passed this boot; run the recovery service") from exc
+    require(ready == {"boot_id": boot_id(), "config": rescan_fingerprint(data)},
+            "BAR recovery readiness is stale or configuration changed")
+    size = re.fullmatch(r"([1-9][0-9]*)([KMGTP])", data.get("BAR0_SIZE_STR", ""))
+    require(size is not None, "invalid BAR0_SIZE_STR")
+    length = int(size[1]) << (10 * ("KMGTP".index(size[2]) + 1))
+    require(length < 2**64 and length & (length - 1) == 0, "invalid BAR0 size")
+    found = False
+    for key, value in data.items():
+        if not key.startswith("BAR_RESCAN_EXPECTED_") or not value:
+            continue
+        found = True
+        expected = set()
+        for entry in value.split():
+            address, sep, base = entry.partition("=")
+            require(sep and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", base),
+                    "invalid expected BAR map")
+            address = normalize_bdf(address, True)
+            require(address not in expected, "duplicate expected BAR map entry")
+            expected.add(address)
+            start = int(base, 16)
+            lo, hi, flags = (int(x, 16) for x in (pci / address / "resource").read_text().splitlines()[0].split())
+            require(start > 0 and start % length == 0 and lo == start and
+                    hi == lo + length - 1 and hi < 2**64 and flags & 0x200 and
+                    not flags & 0x30000000,
+                    f"{address}: current BAR0 no longer matches approved identity map")
+        require(expected == gpu_list(data.get(key.removeprefix("BAR_RESCAN_EXPECTED_"), "")),
+                "expected BAR map must cover exactly the owner GPUs")
+    require(found, "enabled BAR recovery has no expected maps")
+
+
 def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC, runner=run):
     owners, slots, pattern = ownership(data)
     current, pending = vm_refs(vmid, runner)
@@ -329,6 +408,7 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
         require(vmid not in owners.values(), f"registered VM {vmid} claims no managed GPU")
         print(f"gpu-p2p-guard: VM {vmid} has no managed GPUs; no changes")
         return
+    require_rescan_ready(data, pci)
     claimed = current_functions & set(owners)
     require(bool(claimed), "managed auxiliary PCI function claimed without its configured GPU")
     # Reserve each configured slot to a single owner even when that owner

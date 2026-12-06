@@ -75,7 +75,10 @@ status or a running process is a refusal. The ACS helper receives only this
 VM's claimed GPUs, selecting its entire owner set rather than the whole
 fleet. Shared upstream bridges remain refused. ACS approval, readback and
 restoration are documented in [36-acs-policy.md](36-acs-policy.md).
-Rescan safety remains separate work.
+When optional BAR recovery is enabled, the hook requires verified boot/config
+readiness and checks the current BAR map. An incomplete recovery marker
+blocks managed VM starts even if recovery is subsequently disabled.
+See [37-bar-recovery.md](37-bar-recovery.md).
 
 Register the hook on every VM that can claim these reserved PCI devices, and
 do not use PCI hotplug, unguarded QEMU invocations, configuration changes

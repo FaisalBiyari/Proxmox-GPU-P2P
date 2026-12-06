@@ -46,7 +46,9 @@ Read [docs/36-acs-policy.md](docs/36-acs-policy.md) before enabling ACS.
 ## Quickstart
 
 1. **Preflight** (host): GPUs' BAR0 assigned & equal strides; IOMMU on;
-   `dmesg` healthy — `docs/30-vm-config.md`
+   `dmesg` healthy — `docs/30-vm-config.md`. If firmware leaves BARs
+   unassigned, use the explicitly opt-in [BAR recovery procedure](docs/37-bar-recovery.md)
+   before generating the map or applying ACS.
 2. **Generate your map** (host):
    `scripts/gen-vm-args.py --gpus <bdfs> --vmid <id>`
    → prints SeaBIOS tables + QEMU args. *Never hand-copy addresses.*

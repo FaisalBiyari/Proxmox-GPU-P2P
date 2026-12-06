@@ -37,3 +37,8 @@
   slot (bus numbering ≠ what ROM assumed — `lspci -t` the guest FIRST).
 - **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;
   cold cycle; if repeated, suspect physical (riser/cable), not software.
+
+- **Host BAR0 unassigned or firmware failed to enumerate a dedicated GPU chain**
+  → review [37-bar-recovery.md](37-bar-recovery.md). Do not use a global PCI
+  rescan or remove a root port without reviewing its entire subtree. A failed
+  recovery marker requires offline investigation; do not bypass it.

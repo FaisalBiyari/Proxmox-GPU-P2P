@@ -415,6 +415,10 @@ def main(argv=None):
         require(data.get("ACS_TRUSTED_SINGLE_OWNER") == "YES",
                 "explicit acceptance of ACS isolation risk required")
     with locked_state():
+        if not args.discover and mode in ("apply", "restore"):
+            guard.require_no_rescan_failure(STATE)
+        if not args.discover and mode == "apply":
+            guard.require_rescan_ready(data, PCI, STATE)
         topo = Topology()
         for gpu in set().union(*sets.values()):
             require(gpu in topo.paths, f"configured GPU {gpu} absent")

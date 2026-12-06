@@ -5,12 +5,13 @@
 - GPUs' BAR0 **assigned and equal** (`cat /sys/bus/pci/devices/*/resource`
   line 1 for each; none may be `0x0`).
 - **Firmware BAR quirk**: some platforms (our Mac Pro 2019) leave the switch
-  chain's BARs unassigned at cold boot. `gpu-p2p-bars-rescan.sh` (+ its unit)
-  remove+rescans the root port until the kernel assigns them.
-- ⚠️ Any PCI rescan RE-INITIALIZES bridges with firmware-default ACS → your
-  ACS-clear unit must be ordered `After=` the rescan unit
-  (`systemd/gpu-p2p-acs-clear.service` documents exactly this line; omitting
-  it cost us days of "why is bandwidth 4.9 again").
+  chain's BARs unassigned at cold boot. Optional recovery is disabled by
+  default and requires explicit per-set manifests and expected BAR maps.
+  Follow [37-bar-recovery.md](37-bar-recovery.md) with all VMs stopped.
+- A PCI rescan may reinitialize ACS and invalidate its saved journal.
+  Recover before applying ACS; restore any existing ACS state first.
+  Enabled recovery requires verified boot-local readiness before ACS and
+  managed VM startup.
 - Kernel: stock distro/PVE kernels are fine — **no custom kernel needed**.
 
 ## Generate your config (the only sanctioned way to get numbers)

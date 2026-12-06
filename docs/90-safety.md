@@ -23,7 +23,7 @@
    A mis-mapped identity BAR still produces fast copies — of your data, into
    nowhere (or the wrong GPU). Bandwidth alone proves nothing.
 6. **BIOS/firmware quirks**: some platforms refuse BAR assignment under hot
-   ports at cold boot (we rescan; see 30-vm-config). Others lock BAR sizes —
+   ports at cold boot (optional recovery; see [37-bar-recovery.md](37-bar-recovery.md)). Others lock BAR sizes —
    check `lspci -vv` Resource Status windows are all `[size=...]` assigned.
 
 ## Risk surface of this repo's artifacts
@@ -35,8 +35,10 @@
   this safe for untrusted tenants. Treat each affected subtree as one trusted
   domain. Explicit opt-in, dedicated bridge allowlists, verified writes and
   a recovery journal are required. See [36-acs-policy.md](36-acs-policy.md).
-- PCI rescan unit: removes/re-adds a root-port subtree at boot. Scoped to
-  `BAR0_ROOTPORT`; do not point it at buses carrying boot/storage devices.
+- PCI recovery: explicitly opt-in, exact per-set subtree manifests, stopped
+  VMs, reviewed BAR maps and parent-bus rescan only. Removal may disrupt
+  hardware or trigger driver probing; no automatic unbind/reset or global
+  rescan. Failures block managed starts. See [37-bar-recovery.md](37-bar-recovery.md).
 
 ## Recovery ladder (when something is wrong)
 1. Wrong bandwidth but works → check ACS (rule 4), then verify (rule 5).

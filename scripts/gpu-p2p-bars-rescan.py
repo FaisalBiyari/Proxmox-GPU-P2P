@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Opt-in recovery of unassigned GPU BARs by one scoped PCI remove/rescan."""
+import argparse
+import contextlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+
+PCI = Path("/sys/bus/pci/devices")
+BUS = Path("/sys/class/pci_bus")
+STATE = Path("/run/proxmox-gpu-p2p")
+CONF = Path("/etc/gpu-p2p.conf")
+GUARD = Path("/usr/local/sbin/gpu-p2p-vm-guard.py")
+ACS = Path("/usr/local/sbin/gpu-p2p-acs.py")
+PENDING = "rescan-recovery.json"
+READY = "rescan-ready.json"
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+
+
+class Refuse(RuntimeError):
+    pass
+
+
+def require(ok, msg):
+    if not ok:
+        raise Refuse(msg)
+
+
+def addresses(value):
+    items = value.split()
+    require(all(BDF.fullmatch(x) for x in items) and len(set(items)) == len(items),
+            "expected unique full lowercase PCI BDFs")
+    return set(items)
+
+
+def slot(bdf):
+    return bdf.split(".")[0]
+
+
+def size_bytes(value):
+    m = re.fullmatch(r"([1-9][0-9]*)([KMGTP])", value)
+    require(m is not None, "BAR0_SIZE_STR must be a positive binary size, e.g. 32G")
+    size = int(m[1]) << (10 * ("KMGTP".index(m[2]) + 1))
+    require(size < 2**64 and size & (size - 1) == 0, "BAR0 size must be a power of two")
+    return size
+
+
+def expected_map(value, gpus, size):
+    result = {}
+    for entry in value.split():
+        bdf, sep, addr = entry.partition("=")
+        require(sep and BDF.fullmatch(bdf) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", addr),
+                "expected BDF=0xBAR0 entries")
+        require(bdf not in result, f"duplicate expected BAR0 for {bdf}")
+        base = int(addr, 16)
+        require(base > 0 and base % size == 0 and base + size <= 2**64,
+                f"{bdf}: invalid or unaligned expected BAR0")
+        result[bdf] = base
+    require(set(result) == gpus, "expected BAR0 map must cover exactly the owner GPUs")
+    ordered = sorted(result.values())
+    require(all(a + size <= b for a, b in zip(ordered, ordered[1:])), "overlapping expected BARs")
+    return result
+
+
+def targets(data, owners):
+    require(data.get("BAR_RESCAN_ENABLED", "NO") in ("YES", "NO"), "invalid BAR_RESCAN_ENABLED")
+    if data.get("BAR_RESCAN_ENABLED") != "YES":
+        return []
+    size = size_bytes(data.get("BAR0_SIZE_STR", ""))
+    result, all_members, all_ranges = [], set(), []
+    for vm in sorted(set(owners.values())):
+        name = data["OWNER_" + vm]
+        port = data.get("BAR_RESCAN_PORT_" + name, "")
+        devices = data.get("BAR_RESCAN_DEVICES_" + name, "")
+        expected = data.get("BAR_RESCAN_EXPECTED_" + name, "")
+        if not (port or devices or expected):
+            continue
+        require(BDF.fullmatch(port) is not None, f"{name}: explicit bridge BDF required")
+        gpus = {g for g, owner in owners.items() if owner == vm}
+        members = addresses(devices)
+        require(port in members and gpus <= members, f"{name}: manifest must include bridge and all GPUs")
+        require(not members & all_members, "rescan manifests overlap")
+        all_members |= members
+        mapping = expected_map(expected, gpus, size)
+        all_ranges.extend(mapping.values())
+        result.append((vm, port, members, mapping, size))
+    require(result, "rescan enabled but no complete per-owner target configured")
+    ordered = sorted(all_ranges)
+    require(all(a + size <= b for a, b in zip(ordered, ordered[1:])), "BAR maps overlap across targets")
+    for key, value in data.items():
+        for prefix in ("BAR_RESCAN_PORT_", "BAR_RESCAN_DEVICES_", "BAR_RESCAN_EXPECTED_"):
+            if key.startswith(prefix) and value:
+                require(key[len(prefix):] in {data["OWNER_" + v] for v in owners.values()},
+                        f"{key}: unknown owner set")
+    return result
+
+
+def bar_state(path, expected, size):
+    fields = (path / "resource").read_text().splitlines()[0].split()
+    require(len(fields) == 3, f"{path.name}: malformed BAR0 resource")
+    lo, hi, flags = (int(x, 16) for x in fields)
+    require(0 <= lo <= hi < 2**64 and 0 <= flags < 2**64, f"{path.name}: invalid BAR0")
+    if lo == 0:
+        require((hi == 0 and flags == 0) or
+                (flags & 0x200 and hi in (0, size - 1)),
+                f"{path.name}: unexpected unassigned BAR0 size/type")
+        return False
+    require(flags & 0x200 and not flags & 0x30000000,
+            f"{path.name}: BAR0 not enabled memory")
+    require(lo == expected and hi - lo + 1 == size,
+            f"{path.name}: BAR0 differs from expected ROM map/size; regenerate or review offline")
+    return True
+
+
+def driver(path):
+    try:
+        return Path(os.readlink(path / "driver")).name
+    except FileNotFoundError:
+        return "unbound"
+
+
+def identity(topo, bdf):
+    p = topo.paths[bdf]
+    values = tuple((p / k).read_text().strip() for k in ("vendor", "device", "class"))
+    require(all(re.fullmatch(r"0x[0-9a-fA-F]{4}", v) and v.lower() != "0xffff"
+                for v in values[:2]), f"{bdf}: invalid PCI identity")
+    require(int(values[2], 16) == topo.classes[bdf], f"{bdf}: PCI class changed")
+    require(p == (topo.pci / bdf).resolve(strict=True), f"{bdf}: PCI path changed")
+    return (str(p), *values)
+
+
+def inventory(topo):
+    return {b: identity(topo, b) for b in sorted(topo.paths)}
+
+
+def parent_rescan(topo, port, bus_root=BUS):
+    bus = port[:7]
+    link = bus_root / bus
+    actual = link.resolve(strict=True)
+    expected = topo.paths[port].parent / "pci_bus" / bus
+    require(actual == expected and (actual / "rescan").is_file(),
+            f"{port}: cannot establish exact parent-bus rescan attribute")
+    return actual / "rescan"
+
+
+def inspect(topo, target, pattern, bus_root=BUS, after=False):
+    vm, port, manifest, mapping, size = target
+    require(topo.bridge(port), f"{port}: not a PCI-to-PCI bridge")
+    subtree = {port} | {b for b, p in topo.paths.items() if topo.paths[port] in p.parents}
+    require(subtree == manifest,
+            f"{port}: subtree differs from manifest; unexpected={sorted(subtree-manifest)}, "
+            f"missing={sorted(manifest-subtree)}")
+    slots = {slot(g) for g in mapping}
+    endpoints = {b for b in subtree if not topo.bridge(b)}
+    require(set(mapping) <= endpoints and all(slot(b) in slots for b in endpoints),
+            f"{port}: unrelated or missing endpoints")
+    for b in sorted(subtree):
+        path = topo.paths[b]
+        ident = identity(topo, b)
+        drv = driver(path)
+        if topo.bridge(b):
+            require(drv in ("pcieport", "unbound"), f"{b}: unexpected bridge driver {drv}")
+            if (path / "iommu_group").exists():
+                group = (path / "iommu_group").resolve(strict=True)
+                members = {p.name for p in (group / "devices").iterdir()}
+                require(b in members and members <= subtree,
+                        f"{b}: bridge IOMMU group extends outside manifest")
+            continue
+        if b in mapping:
+            require(pattern.fullmatch(ident[1][2:] + ":" + ident[2][2:]), f"{b}: GPU ID mismatch")
+            require(topo.classes[b] >> 16 in (0x03, 0x12), f"{b}: not a GPU/display/accelerator class")
+        else:
+            gpu = next(g for g in mapping if slot(g) == slot(b))
+            require(topo.classes[b] >> 8 == 0x0403 and
+                    ident[1] == identity(topo, gpu)[1],
+                    f"{b}: only same-vendor GPU audio auxiliary functions are supported")
+        require(drv == "vfio-pci" or (not after and drv == "unbound"),
+                f"{b}: host driver {drv}; refusing removal or rebinding")
+        require(not (path / "boot_vga").exists() or (path / "boot_vga").read_text().strip() == "0",
+                f"{b}: boot VGA device")
+        require(not (path / "physfn").exists() and not list(path.glob("virtfn*")),
+                f"{b}: SR-IOV function or active VFs")
+        if (path / "sriov_numvfs").exists():
+            require((path / "sriov_numvfs").read_text().strip() == "0", f"{b}: active VFs")
+        group = (path / "iommu_group").resolve(strict=True)
+        members = {p.name for p in (group / "devices").iterdir()}
+        require(b in members and members <= subtree, f"{b}: IOMMU group extends outside manifest")
+    missing = {b for b, base in mapping.items() if not bar_state(topo.paths[b], base, size)}
+    if after:
+        require(not missing, f"{port}: BAR0 still unassigned: {sorted(missing)}")
+    return missing, parent_rescan(topo, port, bus_root)
+
+
+def discover(topo, port, bus_root=BUS):
+    require(topo.bridge(port), f"{port}: not a PCI-to-PCI bridge")
+    print(f"Candidate {port}; parent rescan={parent_rescan(topo, port, bus_root)}")
+    print("Review all descendants; discovery does NOT authorize removal.")
+    for b in sorted(topo.paths):
+        if b == port or topo.paths[port] in topo.paths[b].parents:
+            p = topo.paths[b]
+            ident = identity(topo, b)
+            print(f"  {b} {'bridge' if topo.bridge(b) else 'endpoint'} "
+                  f"{ident[1]}:{ident[2]} class={ident[3]} driver={driver(p)}")
+            if not topo.bridge(b):
+                print(f"    BAR0: {(p / 'resource').read_text().splitlines()[0]}")
+
+
+def all_vms_stopped(guard, proc=Path("/proc")):
+    for vm in sorted(p.stem for p in guard.VM_CONFIGS.iterdir()
+                     if p.suffix == ".conf" and guard.VMID.fullmatch(p.stem)):
+        require(guard.run([guard.QM, "status", vm]).strip() == "status: stopped",
+                f"VM {vm}: not confirmed stopped")
+    if guard.PID_DIR.exists():
+        require(guard.PID_DIR.is_dir(), "invalid QEMU PID directory")
+        require(not list(guard.PID_DIR.glob("*.pid")), "QEMU PID file exists")
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            args = (process / "cmdline").read_bytes().split(b"\0")
+            executable = os.path.basename(args[0])
+            require(not (executable.startswith(b"qemu-system-") or executable in (b"kvm", b"qemu-kvm")),
+                    f"QEMU process {process.name} exists")
+            for fd in (process / "fd").iterdir():
+                try:
+                    dest = os.readlink(fd)
+                except FileNotFoundError:
+                    continue
+                require(not (dest.startswith("/dev/vfio/") or dest == "/dev/iommu" or
+                             dest.startswith("/dev/iommu ") or dest.startswith("anon_inode:[vfio") or
+                             dest.startswith("anon_inode:[iommufd")),
+                        f"VFIO/IOMMU device open by PID {process.name}")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def atomic_json(path, payload):
+    fd, temp = tempfile.mkstemp(prefix=".rescan-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+        sync_dir(path.parent)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def trigger(fd):
+    require(os.write(fd, b"1\n") == 2, "short sysfs write")
+
+
+def remove_rescan(acs, topo, port, bus_rescan):
+    """One attempt. If removal may have partially succeeded, try re-enumeration once."""
+    with contextlib.ExitStack() as stack:
+        remove = acs.safe_fd(topo.paths[port] / "remove", os.O_WRONLY)
+        stack.callback(os.close, remove)
+        rescan = acs.safe_fd(bus_rescan, os.O_WRONLY)
+        stack.callback(os.close, rescan)
+        try:
+            trigger(remove)
+            require(not (topo.pci / port).exists(), f"{port}: device still present after removal")
+        except (Exception, KeyboardInterrupt):
+            # Try the same scoped recovery; never fall back to a global rescan.
+            trigger(rescan)
+            raise
+        trigger(rescan)
+
+
+def verify_after(factory, target, pattern, before, bus_root=BUS, timeout=20, pause=time.sleep):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            topo = factory()
+            require(inventory(topo) == before, "PCI inventory, identity or topology changed")
+            inspect(topo, target, pattern, bus_root, after=True)
+            return topo
+        except (Refuse, OSError, ValueError, IndexError) as exc:
+            if time.monotonic() >= deadline:
+                raise Refuse(f"post-rescan qualification failed: {exc}") from exc
+            pause(0.25)
+
+
+def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
+            bus_root=BUS, idle=None, operation=remove_rescan, verify=verify_after):
+    idle = (lambda: all_vms_stopped(guard)) if idle is None else idle
+    guard.require_no_rescan_failure(state)
+    if mode == "apply":
+        # Invalidate previous success before requalifying. A failed preflight
+        # must not leave an older ready record usable by subsequent VM starts.
+        try:
+            (state / READY).unlink()
+        except FileNotFoundError:
+            pass
+        else:
+            sync_dir(state)
+    topo = factory()
+    before = inventory(topo)
+    plans = []
+    for job in jobs:
+        missing, rescan = inspect(topo, job, pattern, bus_root)
+        print(f"{job[1]}: missing BAR0={sorted(missing)}, parent-bus rescan={rescan}")
+        plans.append((job, missing, rescan))
+    if mode == "check":
+        require(not any(missing for _, missing, _ in plans), "unassigned BAR0 remains")
+        for job, _, _ in plans:
+            inspect(topo, job, pattern, bus_root, after=True)
+        return
+    if mode == "dry-run":
+        return
+    mutate = any(missing for _, missing, _ in plans)
+    boot = guard.boot_id()
+    if mutate:
+        idle()
+        journal = acs.Journal(state, boot)
+        require(not journal.records, "restore existing ACS journal before PCI removal")
+        atomic_json(state / PENDING, {"boot_id": boot, "targets": [p[0][1] for p in plans],
+                                     "before": before})
+        # A stale ready record cannot override a pending marker.
+        try:
+            for job, missing, rescan in plans:
+                if not missing:
+                    continue
+                idle()
+                topo = factory()
+                require(inventory(topo) == before, "PCI inventory changed before removal")
+                now, current_rescan = inspect(topo, job, pattern, bus_root)
+                require(now == missing and current_rescan == rescan, "rescan plan changed")
+                operation(acs, topo, job[1], rescan)
+                verify(factory, job, pattern, before, bus_root)
+            topo = factory()
+            require(inventory(topo) == before, "PCI inventory changed during recovery")
+            for job, _, _ in plans:
+                inspect(topo, job, pattern, bus_root, after=True)
+            atomic_json(state / READY, {"boot_id": boot, "config": guard.rescan_fingerprint(data)})
+            (state / PENDING).unlink()
+            sync_dir(state)
+        except (Exception, KeyboardInterrupt) as exc:
+            raise Refuse(f"recovery incomplete: {exc}; retain {state / PENDING}; "
+                         "managed VM starts blocked; recover offline") from exc
+    else:
+        for job, _, _ in plans:
+            inspect(topo, job, pattern, bus_root, after=True)
+        atomic_json(state / READY, {"boot_id": boot, "config": guard.rescan_fingerprint(data)})
+    print("BAR rescan: verified expected assignments, PCI inventory and VFIO binding")
+
+
+def load(path, name):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        import stat
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022,
+                f"{path}: unsafe installed module")
+    finally:
+        os.close(fd)
+    spec = importlib.util.spec_from_file_location(name, path)
+    require(spec is not None and spec.loader is not None, f"missing companion {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    op = p.add_mutually_exclusive_group()
+    op.add_argument("--discover", action="store_true")
+    op.add_argument("--dry-run", action="store_true")
+    op.add_argument("--check", action="store_true")
+    p.add_argument("--port", help="full bridge BDF; discovery only")
+    args = p.parse_args(argv)
+    require(os.geteuid() == 0, "root required")
+    require(bool(args.port) == args.discover, "--discover requires --port; other modes use config")
+    guard, acs = load(GUARD, "gpu_p2p_guard"), load(ACS, "gpu_p2p_acs")
+    with guard.host_lock(), acs.locked_state():
+        with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
+            data = guard.read_config(f.read())
+        if args.discover:
+            require(BDF.fullmatch(args.port), "invalid bridge BDF")
+            discover(acs.Topology(), args.port)
+            return
+        guard.require_no_rescan_failure(STATE)
+        owners, _, pattern = guard.ownership(data)
+        jobs = targets(data, owners)
+        if not jobs:
+            print("BAR rescan disabled; no PCI changes")
+            return
+        recover(acs.Topology, jobs, pattern, acs, data, guard,
+                mode="check" if args.check else "dry-run" if args.dry_run else "apply")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f"gpu-p2p-bars-rescan: REFUSE: {exc}", file=sys.stderr)
+        sys.exit(1)

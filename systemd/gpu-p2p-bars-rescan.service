@@ -1,14 +1,13 @@
 [Unit]
-Description=Force BAR assignment under root port that firmware skips (gpu-p2p)
-Documentation=docs/30-vm-config.md#firmware-bar-quirk
-DefaultDependencies=no
-After=local-fs.target
+Description=Verify or explicitly recover dedicated GPU BAR assignments
+After=local-fs.target pve-cluster.service systemd-udev-trigger.service
 Before=gpu-p2p-acs-clear.service pve-guests.service
-
+# This service is optional and must not be enabled before host qualification.
+# Enabled recovery is gated by boot/config-bound readiness in ACS and the hook.
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/gpu-p2p-bars-rescan.sh
-
+TimeoutStartSec=300
 [Install]
 WantedBy=multi-user.target
