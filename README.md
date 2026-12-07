@@ -2,17 +2,20 @@
 
 **Switch-local GPU peer-to-peer inside Proxmox VMs.**
 
-The reference lab demonstrated the mechanism; the hardened firmware and
-raw/collective numerical validation harnesses await physical GPU qualification.
-Historical benchmark numbers below are not results of the new harnesses.
+The reference lab reported promising results. The current hardened revision
+has passed automated CI, but has not yet completed physical GPU qualification.
+No deployable binary release is currently approved. See [COMPATIBILITY.md](COMPATIBILITY.md)
+and [RELEASE.md](RELEASE.md). Historical benchmark numbers below are not
+results of the new harnesses.
 
-Vanilla VFIO passthrough caps guest GPU↔GPU bandwidth at the PCIe uplink
-(hairpinning every peer TLP up to the CPU's IOMMU and back). This repo makes
-traffic route *locally inside the PCIe switch instead* — with a **stock host
-kernel**, patched firmware, and a virtual switch topology the guest drivers
-can believe.
+On the reference platform, redirected peer traffic and host-staged copies
+limited observed throughput. The project is designed to enable local
+peer routing within an appropriate physical PCIe switch by using
+host-physical BAR identity, a patched guest SeaBIOS ROM, reviewed ACS policy,
+and a QEMU virtual switch. It does not patch the host kernel. This is not a
+universal VFIO limitation or a guarantee of physical routing.
 
-## What you get
+## Historical reference results (not current qualification)
 
 | Result (reference lab, 4× AMD V620 on a PLX switch) | |
 |---|---|
@@ -50,6 +53,8 @@ Read [docs/36-acs-policy.md](docs/36-acs-policy.md) before enabling ACS.
 
 ## Quickstart
 
+This is a maintenance procedure for a dedicated, trusted test host, not an
+unattended quick deployment. Review the hardware protocol before changes.
 Start with the inert [configuration template](etc/gpu-p2p.conf) and
 [configuration/migration guide](docs/34-configuration.md). All hardware
 changes require explicit host-specific authorization. The historical lab
@@ -100,14 +105,16 @@ fault tests and firmware rebuild/provenance checks. See
 [docs/48-ci.md](docs/48-ci.md) for the exact check and its limitations.
 A successful workflow is not physical hardware or publication clearance.
 
-## Hardware matrix
+## Hardware qualification
 
-| Platform | Status |
-|---|---|
-| Mac Pro 2019 · 4× V620 (PLX PEX8780/96 chain) · PVE 9, kernel 6.17.13-21-pve | ✅ proven (numbers above) |
-| Any PCIe switch + large-BAR AMD GPUs, same topology | 🔜 mechanism general — we want your report |
-| NVIDIA GPUs / Intel VMD / AMD XGMI boxes | ❓ untested; identity math is the same, doorbell BAR maps differ |
-| Guests booted via OVMF/UEFI | ❓ patch is SeaBIOS; OVMF port would need the same BAR placement |
+See [COMPATIBILITY.md](COMPATIBILITY.md) for the precise evidence levels,
+qualified scope and unsupported configurations. The Mac Pro 2019 / V620
+reference lab remains the first candidate, not a certification of this
+revision. No hardware configuration is currently marked qualified.
+Follow [docs/49-hardware-qualification.md](docs/49-hardware-qualification.md)
+and complete the [private report template](docs/qualification-report-template.md)
+with actual observations before promoting any configuration. Keep raw host
+profiles and reports out of the public repository.
 
 ## Layout
 
