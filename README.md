@@ -56,6 +56,9 @@ changes require explicit host-specific authorization. The historical lab
 inventory is separate in `examples/reference-lab.conf`; never install it
 unchanged or copy its addresses onto another host.
 
+0. **Install host components**: follow [docs/33-installation.md](docs/33-installation.md)
+   for the transactional installer, service activation, migration and rollback.
+   Installation does not activate hardware changes.
 1. **Preflight** (host): GPUs' BAR0 and doorbell BARs assigned; IOMMU on;
    `dmesg` healthy — `docs/30-vm-config.md`. If firmware leaves BARs
    unassigned, use the explicitly opt-in [BAR recovery procedure](docs/37-bar-recovery.md)
@@ -97,7 +100,8 @@ unchanged or copy its addresses onto another host.
 
 - `patches/seabios/` — the identity patch (LGPL-3.0) + the exact build config
 - `scripts/` — generator (MIT — the real product), ACS clear, verify, peer3.cu, rccl-check
-- `systemd/` + `hooks/` — persistence with the rescan-ordering fix
+- `systemd/` + `hooks/` — optional ordered boot services and managed-VM interlocks
+- `scripts/install-host.py` — maintenance-only file installation and rollback
 - `examples/` — vLLM serve template (plain-RCCL default; atomic caveats inside)
 - `docs/` — theory, build, config, validation, troubleshooting, safety
 
