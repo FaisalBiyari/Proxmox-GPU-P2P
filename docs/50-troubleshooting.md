@@ -23,7 +23,9 @@
   host identity.
 - **`Can't add chassis slot, error -16`** on `qm start`
   → pcie chassis number collision with PVE's own pci-bridge `chassis_nr`.
-  `scripts/chassis-check.sh <vmid>`; use chassis=41.. (generator default).
+  With the VM stopped, inspect the effective command using the maintenance
+  check in [32-generator.md](32-generator.md). Review free chassis numbers;
+  41 is only the generator default, not proof of availability.
 - **`xio3130-upstream: not a valid device model name`** → it's
   `x3130-upstream` (upstream port) + `xio3130-downstream`. Typo tax.
 - **VM starts but GPU count < expected** → one device already claimed
@@ -62,3 +64,9 @@
   mapping. Do not use reported bandwidth or start serving. The CPU control
   group aggregates all ranks' numerical results; a nonzero worker/launcher
   exit is a failure. See [44-rccl-validation.md](44-rccl-validation.md).
+- **Guest identity verification refusal** → stop qualification. Compare
+  the trusted host manifest digest, firmware readback, guest PCI config
+  and sysfs ranges, and KFD/DRM inventory. Missing or truncated kernel
+  diagnostics are not qualified. Retain evidence and investigate offline;
+  do not probe BAR sizes, write PCI registers, or clear logs to pass.
+  See [41-guest-identity.md](41-guest-identity.md).
