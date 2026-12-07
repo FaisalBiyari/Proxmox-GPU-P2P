@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Local-only, authenticated single-node TP4 vLLM launcher.
+
+The adjacent shell wrapper activates the reviewed ROCm virtual environment.
+This module builds an explicit argv, checks the runtime, and execs vLLM.
+No background process, PID file, automatic restart, or hardware mutation.
+"""
+import argparse
+from decimal import Decimal
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+TOKEN = re.compile(rb"[A-Za-z0-9_-]{32,128}")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
+TP = 4
+RUNTIME_CHECK = """
+import torch
+import torch.distributed as dist
+if not torch.version.hip or not torch.cuda.is_available():
+    raise SystemExit("AMD ROCm PyTorch with accessible GPUs required")
+if torch.cuda.device_count() != 4:
+    raise SystemExit("exactly four visible GPUs required")
+if not dist.is_available() or not dist.is_nccl_available():
+    raise SystemExit("RCCL (PyTorch nccl backend) required")
+print("ROCm runtime preflight: four visible GPUs; RCCL backend available")
+"""
+
+
+class Refuse(RuntimeError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise Refuse(message)
+
+
+def integer(lo, hi):
+    def parse(s):
+        if not re.fullmatch(r"[0-9]{1,9}", s) or not lo <= int(s) <= hi:
+            raise argparse.ArgumentTypeError(f"expected decimal integer {lo}..{hi}")
+        return int(s)
+    return parse
+
+
+def utilization(s):
+    if not re.fullmatch(r"0\.[0-9]{1,3}", s) or not Decimal("0") < Decimal(s) < Decimal("1"):
+        raise argparse.ArgumentTypeError("GPU memory utilization must be a decimal between 0 and 1")
+    return s
+
+
+def model_name(s):
+    if not NAME.fullmatch(s):
+        raise argparse.ArgumentTypeError("invalid served model name")
+    return s
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("--model", required=True, type=Path, help="reviewed local model directory")
+    p.add_argument("--api-key-file", required=True, type=Path, help="private 0600 token file")
+    p.add_argument("--served-model-name", default="p2p-model", type=model_name)
+    p.add_argument("--port", default=8000, type=integer(1024, 65535))
+    p.add_argument("--max-model-len", default=131072, type=integer(1, 1048576))
+    p.add_argument("--gpu-memory-utilization", default="0.90", type=utilization)
+    p.add_argument("--dtype", default="float16", choices=("float16", "bfloat16"))
+    p.add_argument("--trust-reviewed-model-code", action="store_true",
+                   help="explicitly allow reviewed local model Python code (not sandboxed)")
+    p.add_argument("--plan", action="store_true", help="validate files and show argv without GPU preflight or launch")
+    return p
+
+
+def private_key(path, uid):
+    require(path.is_absolute(), "API key file must be an absolute path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(f.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600 and 32 <= info.st_size <= 129,
+                "API key must be a private, owned, single-link regular file (0600)")
+        raw = f.read(130)
+        require(len(raw) == info.st_size, "API key file changed while reading")
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    require(TOKEN.fullmatch(raw), "API key must be one 32..128 character base64url/hex token")
+    return raw.decode("ascii")
+
+
+def local_model(path):
+    require(path.is_absolute(), "model must be an absolute local directory, not a Hub ID")
+    path = path.resolve(strict=True)
+    require(path.is_dir() and (path / "config.json").is_file()
+            and any(p.is_file() for p in path.glob("*.safetensors")),
+            "local model config.json and safetensors weights required")
+    return path
+
+
+def launch(args, venv, env, uid):
+    require(uid != 0, "run as a dedicated unprivileged guest user, never root")
+    require(venv.is_absolute() and (venv / "pyvenv.cfg").is_file(),
+            "a reviewed Python virtual environment is required")
+    exe = venv / "bin/vllm"
+    require(exe.is_file() and os.access(exe, os.X_OK), "vLLM executable missing in selected venv")
+    model = local_model(args.model)
+    key = private_key(args.api_key_file, uid)
+    require(env.get("NCCL_P2P_DISABLE", "0") == "0",
+            "NCCL_P2P_DISABLE conflicts with the P2P qualification example")
+    # Trusted activation may set ROCm library paths and performance tuning.
+    # Preserve those, but explicitly disable unsafe server modes. Do not
+    # accept arbitrary vLLM CLI additions or config-file overrides.
+    clean = dict(env)
+    for name in ("VLLM_API_KEY", "NCCL_DEBUG_FILE", "VLLM_CONFIGURE_LOGGING",
+                 "VLLM_LOGGING_CONFIG_PATH", "PYTHONPATH", "PYTHONHOME",
+                 "VLLM_TORCH_PROFILER_DIR", "VLLM_RPC_BASE_PATH"):
+        clean.pop(name, None)
+    clean.update({
+        "VLLM_SERVER_DEV_MODE": "0", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0",
+        "VLLM_USE_RAY_SPMD_WORKER": "0", "VLLM_HOST_IP": "127.0.0.1",
+        "VLLM_LOGGING_LEVEL": "INFO", "NCCL_P2P_DISABLE": "0",
+        "NCCL_DEBUG": "INFO", "NCCL_DEBUG_SUBSYS": "INIT,GRAPH,P2P,SHM,NET",
+        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1", "VLLM_NO_USAGE_STATS": "1",
+    })
+    # Never transmit the secret via argv; vLLM supports VLLM_API_KEY.
+    # The environment remains readable by privileged/same-user processes.
+    argv = [str(exe), "serve", str(model),
+            "--served-model-name", args.served_model_name,
+            "--tensor-parallel-size", str(TP), "--distributed-executor-backend", "mp",
+            "--disable-custom-all-reduce", "--dtype", args.dtype,
+            "--gpu-memory-utilization", args.gpu_memory_utilization,
+            "--max-model-len", str(args.max_model_len), "--load-format", "safetensors",
+            "--host", "127.0.0.1", "--port", str(args.port),
+            "--disable-fastapi-docs", "--no-enable-log-requests",
+            "--allowed-origins", "[]"]
+    if args.trust_reviewed_model_code:
+        argv.append("--trust-remote-code")
+    return argv, clean, key
+
+
+def main():
+    args = parser().parse_args()
+    os.umask(0o077)
+    venv = Path(sys.prefix)
+    require(sys.prefix != sys.base_prefix, "invoke through vllm-tp4-serve.sh with a real venv")
+    argv, env, key = launch(args, venv, os.environ, os.geteuid())
+    print("Local-only TP4; authenticate API requests and review transport before serving.", flush=True)
+    if args.trust_reviewed_model_code:
+        print("WARNING: reviewed model Python code may execute with this user's privileges.", flush=True)
+    if args.plan:
+        import shlex
+        print(shlex.join(argv))
+        print("API key validated, not printed. Plan only: no GPU/runtime qualification.")
+        return 0
+    # Preflight in a disposable process, before adding the server credential.
+    subprocess.run([sys.executable, "-I", "-c", RUNTIME_CHECK], env=env,
+                   check=True, timeout=90)
+    env["VLLM_API_KEY"] = key
+    print("Starting vLLM in foreground; startup is not readiness or P2P proof.", flush=True)
+    os.execve(argv[0], argv, env)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Refuse, OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Never print environment dictionaries, tokens or file contents.
+        print(f"vllm-tp4: REFUSE: {exc}", file=sys.stderr)
+        sys.exit(1)
