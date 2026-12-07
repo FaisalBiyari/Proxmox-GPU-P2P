@@ -8,15 +8,10 @@ ROM just because the offline schema check passes.
 
 ## Install without overwriting
 
-On the Proxmox host, from the repository root, as root:
-
-```sh
-if [ ! -e /etc/gpu-p2p.conf ] && [ ! -L /etc/gpu-p2p.conf ]; then
-    install -o root -g root -m 0600 etc/gpu-p2p.conf /etc/gpu-p2p.conf
-else
-    echo 'Existing configuration retained; review and migrate it explicitly.'
-fi
-```
+Use the transactional installer in [33-installation.md](33-installation.md).
+It installs the inert template only if the configuration is absent and
+preserves existing configuration bytes and permissions. Install all
+companions together in the required maintenance window.
 
 Use a root-owned regular file, mode 0600 or 0644, not group/world writable.
 Literal assignments only; no shell execution or expansion. Unknown keys,
@@ -58,7 +53,7 @@ Enable the master flag only after review with affected workloads stopped.
 Accept ACS risk explicitly; leave recovery disabled unless necessary and
 qualified. Every operation still performs independent hardware checks.
 When recovery is enabled its configuration must include at least one
-complete target. Do not install or enable boot services until qualified.
+complete target. Installing unit files is inert; do not enable or start boot services until qualified.
 
 With the empty template, the normal ACS and BAR service invocations do
 no PCI work. Explicit check or restore with no configured targets is
@@ -75,8 +70,8 @@ previous lab inventory (both sets, owners, GPU IDs, BAR size, historical
 root-port reference). It is not an installable authorization: all flags
 are NO and actual approved bridge/recovery manifests are intentionally empty.
 
-Back up existing config and scripts and migrate with affected workloads
-stopped. Retain verified host-specific settings; do not overwrite them
+Back up existing config and scripts and migrate using [33-installation.md](33-installation.md)
+with all local VMs and workloads stopped. Retain verified host-specific settings; do not overwrite them
 with the empty template. Add P2P_ENABLED=YES only after review. The legacy
 BAR0_ROOTPORT value is obsolete; remove it and use explicit per-set
 recovery manifests if needed. Install companion scripts together and
