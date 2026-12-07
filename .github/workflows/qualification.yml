@@ -1,0 +1,88 @@
+name: qualification
+# One stable release-quality check for every candidate revision.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: qualification-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  python-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check all Python and shell sources
+        run: |
+          python3 --version
+          python3 -m compileall -q hooks scripts examples tests
+          for file in hooks/*.sh scripts/*.sh examples/*.sh; do
+            bash -n "$file"
+          done
+      - name: Exercise all unprivileged tests without skips
+        run: python3 -I scripts/run-ci-tests.py
+      - name: Exercise safe CLI entrypoints
+        run: |
+          python3 -I scripts/gen-vm-args.py --help
+          python3 -I scripts/compile-rom-profile.py --help
+          python3 -I scripts/install-host.py --help
+          python3 -I scripts/rccl-check.py --help
+          python3 -I scripts/rccl-transport.py --help
+          python3 -I scripts/verify-rom-evidence.py --help
+          bash scripts/verify-identity.sh --help
+          bash examples/vllm-tp4-serve.sh --help
+          python3 -I examples/vllm-api-check.py --help
+          if bash scripts/verify-identity.sh 2:0xc0000000000; then exit 1; fi
+          if python3 scripts/rccl-check.py --ranks 1; then exit 1; fi
+  installation-root:
+    # Hosted runner only. Never execute host installation or hardware mutation.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise isolated root-owned installer fixtures without skips
+        run: sudo /usr/bin/python3 -I scripts/run-ci-tests.py --root-fixtures
+      - name: Verify systemd units without starting services
+        run: |
+          sudo install -m 0755 /usr/bin/true /usr/local/sbin/gpu-p2p-acs-clear.sh
+          sudo install -m 0755 /usr/bin/true /usr/local/sbin/gpu-p2p-bars-rescan.sh
+          units="$(mktemp -d)"
+          cp systemd/*.service "$units/"
+          for unit in pve-cluster pve-guests; do
+            printf '[Unit]\nDescription=CI stub\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' > "$units/$unit.service"
+          done
+          SYSTEMD_UNIT_PATH="$units:" systemd-analyze verify "$units/gpu-p2p-acs-clear.service" "$units/gpu-p2p-bars-rescan.service"
+          echo 'SYSTEMD SYNTAX PASS; no units started'
+  peer3:
+    uses: ./.github/workflows/test-peer3.yml
+  rccl:
+    uses: ./.github/workflows/test-rccl-validation.yml
+  firmware:
+    uses: ./.github/workflows/build-rom.yml
+  required:
+    # Run even when dependencies fail, cancel or skip. A green gate requires
+    # every dependency to finish successfully; never silently accept a skip.
+    if: ${{ always() }}
+    needs: [python-regressions, installation-root, peer3, rccl, firmware]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every qualification job
+        env:
+          PYTHON_RESULT: ${{ needs.python-regressions.result }}
+          ROOT_RESULT: ${{ needs.installation-root.result }}
+          PEER3_RESULT: ${{ needs.peer3.result }}
+          RCCL_RESULT: ${{ needs.rccl.result }}
+          FIRMWARE_RESULT: ${{ needs.firmware.result }}
+        run: |
+          for result in "$PYTHON_RESULT" "$ROOT_RESULT" "$PEER3_RESULT" "$RCCL_RESULT" "$FIRMWARE_RESULT"; do
+            test "$result" = success || { echo "QUALIFICATION REFUSE: dependency=$result"; exit 1; }
+          done
+          printf '%s\n' 'QUALIFICATION PASS: automated CPU, mock hardware, native HIP compile, Gloo and firmware tests.' 'No physical GPU/PVE/ACS/P2P/RCCL runtime or public-release clearance implied.'
