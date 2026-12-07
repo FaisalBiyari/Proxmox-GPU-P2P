@@ -61,8 +61,14 @@ host-specific ROM/profile or historical release asset without review.
 
 ## Qualification
 
-CI builds both the inert default and a synthetic enabled profile, tests
-the profile compiler and boots the test images under QEMU. These artifacts
+CI builds both the inert default and a synthetic enabled profile twice
+from separate clean exports using the same toolchain and normalized
+configuration. It compares ROM hashes, checks exact source archives,
+records package/runner versions and emits a commit-bound evidence manifest.
+It also tests the profile compiler and boots test images under QEMU.
+See [RELEASE.md](../RELEASE.md) for independent evidence verification and
+historical cleanup. The local host-specific build above is not the CI-only
+clean-export workflow; retain its exact build metadata separately. These artifacts
 are test-only, not deployable hardware-qualified firmware. The synthetic
 profile must never be used with real GPUs. The historical release asset
 is not a generic deployment ROM.
