@@ -44,6 +44,8 @@ jobs:
         run: python3 -m unittest discover -s p2p/tests -p test_rom_profile.py -v
       - name: Verify project license and publication boundaries
         run: python3 -m unittest discover -s p2p/tests -p test_licensing.py -v
+      - name: Validate evidence verifier
+        run: python3 -m unittest discover -s p2p/tests -p test_rom_evidence.py -v
       - name: Record build environment
         run: |
           mkdir -p artifacts builds
