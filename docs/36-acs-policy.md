@@ -19,13 +19,10 @@ check require P2P_ENABLED=YES and explicit ACS risk acceptance. Restoration
 does not require either flag to be YES.
 
 Stop affected VMs and workloads, prevent concurrent VM starts and PCI
-hotplug/rescans, and arrange console access. Install the companion VM guard
-per [35-vm-guard.md](35-vm-guard.md) and then, as root:
+hotplug/rescans, and arrange console access. Install all host companions using [33-installation.md](33-installation.md).
+With the installation complete and affected workloads stopped, discover as root:
 
 ```sh
-install -o root -g root -m 0755 scripts/gpu-p2p-acs.py /usr/local/sbin/gpu-p2p-acs.py
-install -o root -g root -m 0755 scripts/acs-clear.sh /usr/local/sbin/acs-clear.sh
-install -o root -g root -m 0755 scripts/gpu-p2p-acs-clear.sh /usr/local/sbin/gpu-p2p-acs-clear.sh
 /usr/local/sbin/acs-clear.sh --from-conf --discover
 ```
 
@@ -105,9 +102,11 @@ power cycle) and verify platform isolation independently.
 
 ## Boot integration
 
-After verified manual application, install and enable the systemd unit.
-Order after PCI rescan services and pve-cluster.service, before
-pve-guests.service. The pre-start hook rechecks ACS; ordering alone does
+After verified manual application and hardware qualification, explicitly enable
+the installed systemd unit as described in [33-installation.md](33-installation.md).
+The unit requires an active pve-cluster.service, orders after udev and optional
+PCI recovery, and before pve-guests.service when scheduled. It does not pull
+in PCI recovery. An incomplete installation transaction prevents activation. The pre-start hook rechecks ACS; ordering alone does
 not propagate failures. When optional BAR recovery is enabled, ACS apply
 requires its boot/config readiness and current BAR0 map. An incomplete PCI
 recovery marker blocks apply/restore. Restore recorded ACS state before
