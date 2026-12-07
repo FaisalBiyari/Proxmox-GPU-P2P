@@ -3,7 +3,6 @@
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ci", ROOT / "scripts/run-ci-tests.py")
@@ -34,8 +33,8 @@ class GateTests(unittest.TestCase):
         roots, _ = ci.select([t for t in tests if t.id().startswith("test_install_host.")], True)
         self.assertEqual(count, 13)
         self.assertEqual(len(roots), 13)
-        self.assertEqual(set(normal) | set(roots), set(tests))
-        self.assertFalse(set(normal) & set(roots))
+        self.assertEqual({t.id() for t in normal + roots}, {t.id() for t in tests})
+        self.assertFalse({t.id() for t in normal} & {t.id() for t in roots})
 
     def test_missing_suite_or_case_refused(self):
         tests = self.fixture()
@@ -68,7 +67,7 @@ class GateTests(unittest.TestCase):
     def test_future_additions_are_selected(self):
         tests = self.fixture() + [Fake("test_new_feature.Tests.test_new")]
         selected, _ = ci.select(tests)
-        self.assertIn(tests[-1], selected)
+        self.assertIn(tests[-1].id(), [t.id() for t in selected])
 
 
 if __name__ == "__main__":
