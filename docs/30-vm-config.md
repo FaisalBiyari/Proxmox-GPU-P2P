@@ -31,7 +31,8 @@ effective QEMU command before startup.
   Firmware sets the start; upstream QEMU exposes that property as read-only.
   Verify actual QEMU/ACPI behavior.
 - `-device x3130-upstream` + `xio3130-downstream` ×N + `vfio-pci,bus=dspN` —
-  the virtual switch (theory: docs/10; chassis trap: scripts/chassis-check.sh)
+  the virtual switch (theory: docs/10; check explicit chassis collisions with
+  the maintenance-only effective-command check in [32-generator.md](32-generator.md))
 - `rombar=0` on each vfio device — VBIOS ROM BAR is noise for compute
 - `-debugcon file:/var/log/proxmox-gpu-p2p/vm-<VMID>.log -global isa-debugcon.iobase=0x402` —
   ROM decision log; the cheapest verification you will ever get.
@@ -49,7 +50,10 @@ not detach host drivers automatically. The generated raw QEMU topology is the
 intended deployment shape (physical qualification pending); native PCI mappings/hotplug are not qualified.
 
 ## Guest
-- Linux with amdgpu; `scripts/verify-identity.sh` must PASS before anything.
+- Linux with amdgpu. Follow [41-guest-identity.md](41-guest-identity.md)
+  for the reviewed version-2 manifest, independently recorded host digest
+  and current-boot verification report. Require exit 0 and
+  `VERIFY-IDENTITY: PASS` before peer or collective qualification.
 - For RCCL/vLLM: ROCm stack as usual; no special env beyond
   `NCCL_P2P_DISABLE=0` (default).
 
