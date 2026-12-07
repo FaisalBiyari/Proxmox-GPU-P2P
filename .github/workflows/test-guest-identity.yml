@@ -1,0 +1,39 @@
+name: test-guest-identity
+on:
+  push:
+    paths:
+      - 'scripts/verify-identity.*'
+      - 'scripts/gen-vm-args.py'
+      - 'scripts/compile-rom-profile.py'
+      - 'tests/test_guest_identity.py'
+      - 'tests/test_gen_vm_args.py'
+      - 'tests/fixtures/**'
+      - '.github/workflows/test-guest-identity.yml'
+  pull_request:
+    paths:
+      - 'scripts/verify-identity.*'
+      - 'scripts/gen-vm-args.py'
+      - 'scripts/compile-rom-profile.py'
+      - 'tests/test_guest_identity.py'
+      - 'tests/test_gen_vm_args.py'
+      - 'tests/fixtures/**'
+      - '.github/workflows/test-guest-identity.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check syntax and CLI
+        run: |
+          bash -n scripts/verify-identity.sh
+          python3 -m py_compile scripts/verify-identity.py
+          bash scripts/verify-identity.sh --help
+          if bash scripts/verify-identity.sh 2:0xc0000000000; then exit 1; fi
+      - name: Run all offline Python regressions
+        run: python3 -m unittest discover -s tests -v
