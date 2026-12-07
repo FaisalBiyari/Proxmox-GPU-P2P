@@ -77,6 +77,13 @@ def parser():
 
 def private_key(path, uid):
     require(path.is_absolute(), "API key file must be an absolute path")
+    # A private file in an untrusted writable directory can be replaced.
+    for parent in path.parents:
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, uid)
+                and (not info.st_mode & 0o022 or
+                     (info.st_uid == 0 and info.st_mode & stat.S_ISVTX)),
+                "API key parent directory is unsafe")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
@@ -120,7 +127,7 @@ def launch(args, venv, env, uid):
         clean.pop(name, None)
     clean.update({
         "VLLM_SERVER_DEV_MODE": "0", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0",
-        "VLLM_USE_RAY_SPMD_WORKER": "0", "VLLM_HOST_IP": "127.0.0.1",
+        "VLLM_ALLOW_INSECURE_SERIALIZATION": "0", "VLLM_HOST_IP": "127.0.0.1",
         "VLLM_LOGGING_LEVEL": "INFO", "NCCL_P2P_DISABLE": "0",
         "NCCL_DEBUG": "INFO", "NCCL_DEBUG_SUBSYS": "INIT,GRAPH,P2P,SHM,NET",
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
@@ -156,6 +163,14 @@ def main():
         print(shlex.join(argv))
         print("API key validated, not printed. Plan only: no GPU/runtime qualification.")
         return 0
+    # Confirm the actual installed CLI supports the security options; no
+    # silent fallbacks to older flags or an unauthenticated server.
+    help_text = subprocess.run([argv[0], "serve", "--help=all"], env=env,
+                               check=True, timeout=90, capture_output=True, text=True).stdout
+    for option in ("--api-key", "--disable-fastapi-docs", "--no-enable-log-requests",
+                   "--allowed-origins", "--load-format", "--distributed-executor-backend",
+                   "--disable-custom-all-reduce"):
+        require(option in help_text, f"installed vLLM CLI missing {option}; review version compatibility")
     # Preflight in a disposable process, before adding the server credential.
     subprocess.run([sys.executable, "-I", "-c", RUNTIME_CHECK], env=env,
                    check=True, timeout=90)
