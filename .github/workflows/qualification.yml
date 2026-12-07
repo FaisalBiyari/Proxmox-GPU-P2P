@@ -31,8 +31,8 @@ jobs:
           python3 -I scripts/gen-vm-args.py --help
           python3 -I scripts/compile-rom-profile.py --help
           python3 -I scripts/install-host.py --help
-          python3 -I scripts/rccl-check.py --help
-          python3 -I scripts/rccl-transport.py --help
+          python3 scripts/rccl-check.py --help
+          python3 scripts/rccl-transport.py --help
           python3 -I scripts/verify-rom-evidence.py --help
           bash scripts/verify-identity.sh --help
           bash examples/vllm-tp4-serve.sh --help
