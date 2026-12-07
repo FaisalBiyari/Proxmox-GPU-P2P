@@ -152,10 +152,20 @@ class InventoryTests(unittest.TestCase):
     def test_sorted_inventory_and_guest_mapping(self):
         self.assertEqual([e["bdf"] for e in self.read()],[B,A])
         files=self.files()
-        guest=json.loads(files["guest-expected.json"])["gpus"]
+        manifest=json.loads(files["guest-expected.json"])
+        profile=json.loads(files["profile.json"])
+        self.assertEqual(manifest["version"],2)
+        self.assertEqual(manifest["vmid"],"1003")
+        self.assertEqual(manifest["hole_start"],profile["hole_start"])
+        self.assertEqual(manifest["hole_size"],profile["hole_size"])
+        guest=manifest["gpus"]
+        self.assertEqual(guest[0]["subsystem_vendor"],0x1002)
+        self.assertEqual(guest[0]["subsystem_device"],1)
         self.assertEqual(guest[0]["host_bdf"], B)
         self.assertEqual(guest[0]["bdf"], "0000:02:00.0")
-        self.assertIn(f"2:{BASE:#x}",files["verify-identity.args"])
+        self.assertEqual(files["verify-identity.args"],
+                         "--manifest guest-expected.json --sha256 " +
+                         g.digest(files["guest-expected.json"]) + "\n")
         self.assertIn(f"vfio-pci,host={B},bus=dsp0,addr=0x0,rombar=0",files["qemu-args.txt"])
         self.assertNotIn("pci-hole64-start",files["qemu-args.txt"])
         self.assertEqual(files,self.files())
