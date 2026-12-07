@@ -1,7 +1,8 @@
 # 50 · Troubleshooting — symptom → cause → fix
 
 - **Bandwidth ≈ 4.9–6 GiB/s (hairpin rate) but everything "works"**
-  → ACS re-latched. Use the installed ACS manager with the relevant --gpus
+  → Possible ACS redirect or transport/baseline change, not a unique diagnosis.
+  Use the installed ACS manager with the relevant --gpus
   scope and --check. Stop affected VMs before reapplying; review topology
   with --discover. Never force a control value or discard recovery state.
   See [36-acs-policy.md](36-acs-policy.md).
@@ -11,12 +12,14 @@
   [44-rccl-validation.md](44-rccl-validation.md). Missing or unfamiliar logs
   are inconclusive, not proof of SHM fallback.
 - **`-110` / "writing beyond doorbell aperture" / ring test failed**
-  → doorbell BAR unassigned (its slot fell outside the forced window).
+  → Possible doorbell mapping/window mismatch; other driver/firmware faults
+  can produce similar symptoms.
   Regenerate the complete bundle with gen-vm-args.py; check the actual BAR
   metadata and reviewed guest aperture bounds per docs/32-generator.md.
 - **`PSP load kdb failed` / `psp reg (0x16080) wait timed out`**
-  → firmware inconsistent (inconsistent BAR/window maps) or out-of-band
-  config writes. Cold power-cycle; verify tables came from one generator run.
+  → Possible firmware inconsistency, mapping error or out-of-band writes.
+  Stop workloads and preserve diagnostics. Use the approved offline recovery
+  plan; a cold power cycle may be necessary. Verify the exact build evidence.
 - **Guest boots, kernel resources ≠ identity (relocated `0x38xx...`)**
   → verify the set-specific ROM and profile against the host and guest.
   Check firmware PASS/refusal and guest resources; logs alone do not prove
@@ -28,8 +31,7 @@
   41 is only the generator default, not proof of availability.
 - **`xio3130-upstream: not a valid device model name`** → it's
   `x3130-upstream` (upstream port) + `xio3130-downstream`. Typo tax.
-- **VM starts but GPU count < expected** → one device already claimed
-  (other VM / host driver). The registered guard checks exclusive ownership,
+- **VM starts but GPU count < expected** → possible ownership, binding, enumeration or initialization issue. The registered guard checks exclusive ownership,
   live QEMU claims and existing vfio-pci binding; see docs/35-vm-guard.md.
   Do not manually detach or reset an in-use GPU.
 - **Hook refuses a VM claiming GPUs it doesn't have in its config**
@@ -39,13 +41,13 @@
   Resolve the discrepancy while the VM is stopped using the supported qm
   configuration interface, then compare `qm config <vmid> --current 1` and
   `qm config <vmid>`. Do not edit a live VM configuration to bypass the guard.
-- **Raw peer test fails** (`wrong>0`, HIP error, or missing `PEER3: PASS`) → identity table shifted a
-  slot or other identity/data error. Stop and compare actual host and
+- **Raw peer test fails** (`wrong>0`, HIP error, or missing `PEER3: PASS`) → possible mapping, transfer or data-integrity error. Stop and compare actual host and
   guest mapping. Check the failing mode, pair and trial in the log; do not
   accept partial results or start RCCL. See [42-raw-p2p.md](42-raw-p2p.md).
   The hardened firmware rejects detectable topology errors.
-- **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;
-  cold cycle; if repeated, suspect physical (riser/cable), not software.
+- **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → possible power/link, enumeration or device failure. Stop and investigate
+  offline; a controlled cold power cycle may be required. Do not assume a
+  specific hardware or software cause.
 
 - **Host BAR0 unassigned or firmware failed to enumerate a dedicated GPU chain**
   → review [37-bar-recovery.md](37-bar-recovery.md). Do not use a global PCI
