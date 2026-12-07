@@ -309,15 +309,21 @@ def artifacts(meta, data, entries, compiler):
     header = compiler.render(profile)
     args = qemu_args(entries, profile, meta["rom"], meta["debug_log"],
                      meta["chassis_start"], meta["upstream_slot"])
-    guest = [{"bdf": f"0000:{g['bus']:02x}:00.0", "host_bdf": e["bdf"], **g}
+    guest = [{"bdf": f"0000:{g['bus']:02x}:00.0", "host_bdf": e["bdf"],
+              "subsystem_vendor": e["subsystem_vendor"],
+              "subsystem_device": e["subsystem_device"], **g}
              for e, g in zip(entries, profile["gpus"])]
+    guest_manifest = {"version": 2, "vmid": meta["vmid"],
+                      "hole_start": profile["hole_start"], "hole_size": profile["hole_size"],
+                      "upstream_slot": meta["upstream_slot"], "gpus": guest}
     host = {"version": 1, **meta, "owner": data["OWNER_" + meta["vmid"]], "devices": entries}
     ownership = {k: data[k] for k in ("GPUS", "GPU_REGEX", "P2P_VMIDS")}
     ownership.update({k: data[k] for k in sorted(data) if k.startswith(("SET_", "OWNER_"))})
+    manifest_text = json_text(guest_manifest)
     result = {"profile.json": json_text(profile), "p2p-profile.h": header,
               "qemu-args.txt": shlex.join(args) + "\n", "host-map.json": json_text(host),
-              "guest-expected.json": json_text({"version": 1, "gpus": guest}),
-              "verify-identity.args": " ".join(f"{g['bus']}:{g['bar0']:#x}" for g in guest) + "\n",
+              "guest-expected.json": manifest_text,
+              "verify-identity.args": f"--manifest guest-expected.json --sha256 {digest(manifest_text)}\n",
               "ownership.conf": "# Review-only ownership snapshot; do not install as configuration.\n" +
               "".join(f'{k}="{v}"\n' for k, v in ownership.items())}
     result["SHA256SUMS"] = "".join(f"{digest(result[k])}  {k}\n" for k in sorted(result))
