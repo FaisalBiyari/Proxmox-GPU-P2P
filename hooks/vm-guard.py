@@ -28,6 +28,7 @@ LOCK = Path("/run/lock/proxmox-gpu-p2p.guard.lock")
 RESCAN_STATE = Path("/run/proxmox-gpu-p2p")
 RESCAN_PENDING = "rescan-recovery.json"
 RESCAN_READY = "rescan-ready.json"
+INSTALL_PENDING = Path("/var/lib/proxmox-gpu-p2p/installer/pending.json")
 QM = "/usr/sbin/qm"
 ACS = "/usr/local/sbin/acs-clear.sh"
 GENERATOR = "/usr/local/sbin/gen-vm-args.py"
@@ -450,7 +451,17 @@ def rescan_directory(state):
     return True
 
 
+def require_no_install_transaction(path=None):
+    path = INSTALL_PENDING if path is None else path
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise Refuse("incomplete installation transaction; keep VMs stopped and recover offline")
+
+
 def require_no_rescan_failure(state=RESCAN_STATE):
+    require_no_install_transaction()
     if rescan_directory(state):
         try:
             (state / RESCAN_PENDING).lstat()
@@ -601,6 +612,7 @@ def main(argv):
         return 0
     require(os.geteuid() == 0, "pre-start guard requires root")
     with host_lock():
+        require_no_install_transaction()
         with os.fdopen(secure_open(CONF, os.O_RDONLY), "r") as f:
             data = read_config(f.read())
         guard(argv[0], data)
