@@ -1,57 +1,94 @@
 #!/usr/bin/env python3
-"""
-rccl-check.py — prove RCCL actually uses PCIe P2P (not host-staged SHM) between
-your VM GPUs, and report bus bandwidth.  MIT licensed.
+# SPDX-License-Identifier: MIT
+"""ROCm-only, single-node, all-rank FP32 SUM validation under torchrun."""
+from datetime import timedelta
+import json
+import os
+import socket
+import sys
 
-Run inside the VM with any ROCm torch environment:
-    source <venv>/bin/activate          # always activate (ROCm venv gotcha!)
-    python rccl-check.py --ranks 4 --size-mib 256 --iters 30
+from rccl_validation import (check_metadata, config, exclusive_text, gather,
+                             launch_identity, parser, private_dir, require,
+                             run_trials, summary, valid_config, VISIBILITY, TUNING)
 
-Interpretation:
-    via P2P/IPC   = switch-local identity path works (expect near raw-copy bw)
-    via SHM/...   = RCCL fell back to host staging (fix topology visibility:
-                    GPUs must be siblings under one virtual switch; a synthetic
-                    per-root-port layout reports isAllDirectP2p=0)
-Bandwidth basis: vllm:generation-style counters do not exist here — we use the
-NCCL math: busbw = algobw * 2(n-1)/n for ring allreduce.
-"""
-import argparse, os, subprocess, sys, time
-import torch
-import torch.distributed as dist
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--ranks", type=int, default=int(os.environ.get("WORLD_SIZE", "2")))
-ap.add_argument("--size-mib", type=int, default=256)
-ap.add_argument("--iters", type=int, default=30)
-a = ap.parse_args()
+def main(argv=None):
+    args = parser().parse_args(argv)
+    c = config(args)
+    valid_config(c)
+    rank = launch_identity(os.environ, c["ranks"])
+    directory = private_dir(args.log_dir)
+    require(not (directory / "numerical.json").exists(), "run directory already contains a receipt")
+    log = directory / f"rank-{rank}.log"
+    # Exclusive reservation prevents stale log reuse. RCCL opens this file itself.
+    exclusive_text(log, "")
+    os.environ["NCCL_DEBUG"] = "INFO"
+    os.environ["NCCL_DEBUG_SUBSYS"] = "INIT,GRAPH,P2P,SHM,NET"
+    os.environ["NCCL_DEBUG_FILE"] = str(log)
+    os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
 
-dist.init_process_group("nccl")
-r = int(os.environ["LOCAL_RANK"])
-torch.cuda.set_device(r)
-n = a.size_mib * 2**20 // 4
-t = torch.full((n,), 1.0, dtype=torch.float32, device=f"cuda:{r}")
-dist.all_reduce(t)
-torch.cuda.synchronize()
-# validate ONCE (allreduce is in-place: value == world_size after the first)
-sane = abs(t[0].item() - dist.get_world_size()) < 1e-3
-for _ in range(5):
-    dist.all_reduce(t)
-torch.cuda.synchronize()
-t0, it = time.time(), 0
-while time.time() - t0 < 2 and it < a.iters:   # time-boxed loop
-    dist.all_reduce(t)
-    it += 1
-torch.cuda.synchronize()
-dt = (time.time() - t0) / it
-size = t.numel() * 4
-algobw = size / dt
-busbw = algobw * 2 * (dist.get_world_size() - 1) / dist.get_world_size()
-if r == 0:
-    print(f"allreduce {a.size_mib} MiB x {dist.get_world_size()} ranks: "
-          f"{dt*1e3:.2f} ms  algobw={algobw/2**30:.2f} GiB/s  busbw={busbw/2**30:.2f} GiB/s"
-          f"  sum-check={'OK' if sane else 'BROKEN'}")
-    if busbw / 2**30 < 0.5:
-        print("Hint: near-zero busbw with 'via SHM' in NCCL_DEBUG=INFO output = "
-              "RCCL refused P2P. Check guest sees GPUs under one switch "
-              "(lspci -t) and host ACS cleared.")
-dist.destroy_process_group()
+    # These settings must precede import/initialization of the HIP/NCCL runtime.
+    import torch
+    import torch.distributed as dist
+
+    require(torch.version.hip and torch.cuda.is_available(),
+            "a working AMD ROCm PyTorch installation is required (not CUDA or CPU)")
+    require(dist.is_available() and dist.is_gloo_available() and dist.is_nccl_available(),
+            "PyTorch must provide both CPU Gloo and ROCm RCCL (nccl backend)")
+    require(torch.cuda.device_count() == c["ranks"], "visible GPU count differs from --ranks")
+    torch.set_num_threads(1)
+    torch.cuda.set_device(rank)  # before any process-group creation
+    require(torch.cuda.current_device() == rank, "failed to select rank-local GPU")
+    device = torch.device("cuda", rank)
+    prop = torch.cuda.get_device_properties(device)
+    run_id = os.environ.get("TORCHELASTIC_RUN_ID", "")
+    require(run_id and run_id != "none", "use torchrun --standalone --nnodes=1")
+    record = {"rank": rank, "local_rank": rank, "visible_count": torch.cuda.device_count(),
+              "pid": os.getpid(), "host": socket.gethostname(), "run_id": run_id,
+              "log_dir": str(directory),
+              "config": c, "device": str(prop.name),
+              "uuid": str(getattr(prop, "uuid", "") or ""),
+              "runtime": {"torch": str(torch.__version__), "hip": str(torch.version.hip),
+                          "rccl": str(torch.cuda.nccl.version())},
+              "environment": {k: os.environ.get(k) for k in VISIBILITY + TUNING}}
+    timeout = timedelta(seconds=c["timeout_seconds"])
+    # Independent CPU control plane. Metadata and failure aggregation must
+    # not rely on the very GPU collective whose numerical correctness is tested.
+    dist.init_process_group(backend="gloo", init_method="env://", timeout=timeout)
+    require(dist.get_rank() == rank and dist.get_world_size() == c["ranks"],
+            "distributed group disagrees with torchrun")
+    metadata = gather(dist, record, c["ranks"])
+    check_metadata(metadata, c)
+    if rank == 0:
+        print("CONFIG " + json.dumps({"config": c, "ranks": metadata}, sort_keys=True), flush=True)
+    group = dist.new_group(ranks=list(range(c["ranks"])), backend="nccl", timeout=timeout)
+    with torch.inference_mode():
+        results = run_trials(torch, dist, group, device, lambda: torch.cuda.synchronize(device),
+                             rank, c)
+    stats = summary(results, c)
+    # Normal teardown is collective and checked. On failure, propagate a
+    # nonzero worker exit; torchrun must terminate peers (no retry/restart).
+    dist.destroy_process_group(group)
+    dist.barrier()
+    dist.destroy_process_group()
+    if rank == 0:
+        report = {"version": 1, "kind": "rocm-rccl-fp32-sum", "config": c,
+                  "ranks": metadata, "trials": results, "summary": stats,
+                  "transport": "NOT_VERIFIED"}
+        exclusive_text(directory / "numerical.json",
+                       json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n")
+        print("SUMMARY " + json.dumps(stats, sort_keys=True), flush=True)
+        print(f"RCCL NUMERICAL PASS ranks={c['ranks']} verified_trials={len(results)} "
+              f"timed_trials={c['iters']} words_per_rank={c['size_mib']*(1<<20)//4} "
+              "wrong=0 transport=NOT_VERIFIED", flush=True)
+        print(f"After torchrun exits 0, verify transport: python3 scripts/rccl-transport.py --log-dir {directory}",
+              flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"RCCL FAIL rank={os.environ.get('RANK', '?')}: {exc}", file=sys.stderr, flush=True)
+        raise

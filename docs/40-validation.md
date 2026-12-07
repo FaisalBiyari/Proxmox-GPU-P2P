@@ -21,9 +21,15 @@
    identities with the guest bundle. Evaluate bandwidth separately against
    measured baselines; do not infer SDMA or switch-local routing from numerical PASS.
 
-5. **Collective transport** (guest)
-   `NCCL_DEBUG=INFO torchrun --nproc-per-node N rccl-check.py --ranks N`
-   → `via P2P/IPC` (not SHM) + busbw near rung-4 numbers.
+5. **RCCL collective numerical validation and transport evidence** (guest)
+   Follow [44-rccl-validation.md](44-rccl-validation.md). Launch with the exact
+   expected rank count via single-node torchrun and a fresh private log
+   directory. Require `RCCL NUMERICAL PASS`, every word on every rank in
+   every trial verified, and launcher exit 0. Then run the separate
+   `rccl-transport.py` audit and require `RCCL TRANSPORT EVIDENCE PASS`.
+   Compare reported PCI identities to the guest bundle, review bandwidth
+   against the hardware baseline and verify actual route evidence. A log
+   match or normalized busbw alone is not proof of physical routing.
 
 6. **Application** — your serving/training stack; examples/vllm-tp4-serve.sh
    for the shape of a rollout (transport check inside).
@@ -35,4 +41,5 @@ every silent-fallback mode in this stack reports success while slower.
 ## Operational note
 Run validation rungs 4–5 with the GPUs otherwise **idle**: a raw P2P harness
 started while a serving stack holds KFD can wedge in `D` state (observed).
-Stop the workload, validate, restart — validation is minutes.
+Stop the workload, validate, and restart only after every gate passes.
+An incomplete or stuck run is a failure; recover offline, not by forcing PCI removal.

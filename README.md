@@ -3,8 +3,8 @@
 **Switch-local GPU peer-to-peer inside Proxmox VMs.**
 
 The reference lab demonstrated the mechanism; the hardened firmware and
-full-buffer numerical validation harness await physical GPU qualification.
-Historical benchmark numbers below are not results of the new harness.
+raw/collective numerical validation harnesses await physical GPU qualification.
+Historical benchmark numbers below are not results of the new harnesses.
 
 Vanilla VFIO passthrough caps guest GPU↔GPU bandwidth at the PCIe uplink
 (hairpinning every peer TLP up to the CPU's IOMMU and back). This repo makes
@@ -18,12 +18,13 @@ can believe.
 |---|---|
 | Raw P2P, all 12 directions | **10.1–11.6 GiB/s** (was 4.9) |
 | Historical destination-checked SM stores | **0 mismatches / 4 M words per pair** (legacy harness; not full numerical qualification) |
-| RCCL allreduce busbw (TP4) | **11.44 GiB/s** (`via P2P/IPC`, was 1.31 SHM) |
+| Historical RCCL allreduce busbw (TP4) | **11.44 GiB/s** (reported `via P2P/IPC`, was 1.31 SHM; legacy harness) |
 | vLLM 27B fp16 TP4 decode | **47.2 t/s @1K · 41.6 t/s @240K** |
-| Reference bare-metal | 12.23 GiB/s → in-VM now ≈ 96 % |
+| Reference bare-metal | 12.23 GiB/s → historical in-VM result ≈ 93.5 % |
 
-> 11.44 GiB/s exceeds the x8-Gen3 uplink wire speed (~6.7): the traffic
-> *cannot* have hairpinned. That's the proof this works.
+> The historical normalized bus bandwidth and transport logs are consistent
+> with switch-local traffic, but busbw is not a physical link measurement.
+> Confirm route, identity, ACS and numerical correctness on the actual hardware.
 
 ## How (one paragraph)
 
@@ -77,7 +78,9 @@ unchanged or copy its addresses onto another host.
 7. **Validate raw P2P**: follow [docs/42-raw-p2p.md](docs/42-raw-p2p.md);
    require exit 0 and complete `PEER3: PASS` for all directed pairs and
    three transfer modes. Compare bandwidth against actual hardware baselines.
-   Then validate RCCL with `scripts/rccl-check.py`.
+8. **Validate RCCL**: follow [docs/44-rccl-validation.md](docs/44-rccl-validation.md)
+   for the all-rank FP32 SUM test and separate per-rank channel evidence audit.
+   Both gates must pass before application testing.
 
 ## Hardware matrix
 

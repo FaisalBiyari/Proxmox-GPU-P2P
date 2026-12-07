@@ -1,0 +1,54 @@
+name: test-rccl-validation
+on:
+  push:
+    paths:
+      - 'scripts/rccl*'
+      - 'tests/test_rccl_validation.py'
+      - 'tests/rccl_gloo_smoke.py'
+      - '.github/workflows/test-rccl-validation.yml'
+  pull_request:
+    paths:
+      - 'scripts/rccl*'
+      - 'tests/test_rccl_validation.py'
+      - 'tests/rccl_gloo_smoke.py'
+      - '.github/workflows/test-rccl-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate contract and log parser
+        run: |
+          python3 -m py_compile scripts/rccl-check.py scripts/rccl_validation.py scripts/rccl-transport.py
+          python3 -m unittest discover -s tests -p test_rccl_validation.py -v
+          python3 scripts/rccl-check.py --help
+          if python3 scripts/rccl-check.py --ranks 1; then exit 1; fi
+  distributed-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install CPU-only PyTorch
+        run: |
+          python3 -m venv /tmp/rccl-cpu
+          /tmp/rccl-cpu/bin/pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Real multi-process CPU Gloo reductions (not GPU RCCL)
+        run: |
+          /tmp/rccl-cpu/bin/torchrun --standalone --nnodes=1 --nproc-per-node=4 --max-restarts=0 tests/rccl_gloo_smoke.py
+          for fault in tail nan stale; do
+            set +e
+            timeout 90s /tmp/rccl-cpu/bin/torchrun --standalone --nnodes=1 --nproc-per-node=2 --max-restarts=0 tests/rccl_gloo_smoke.py --fault "$fault" > "/tmp/fault-$fault.log" 2>&1
+            rc=$?
+            set -e
+            cat "/tmp/fault-$fault.log"
+            test "$rc" = 1
+            grep -F "CPU GLOO EXPECTED REFUSAL fault=$fault all_ranks=2" "/tmp/fault-$fault.log"
+          done

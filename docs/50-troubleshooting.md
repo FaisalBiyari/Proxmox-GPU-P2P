@@ -5,9 +5,11 @@
   scope and --check. Stop affected VMs before reapplying; review topology
   with --discover. Never force a control value or discard recovery state.
   See [36-acs-policy.md](36-acs-policy.md).
-- **`via SHM/direct` in NCCL_DEBUG** → guest topology: GPUs not siblings
-  (virtual switch args missing) or wrong ROM (no `P2P` lines in
-  the per-VM firmware log). `lspci -t` in guest must show one common upstream.
+- **RCCL channel evidence reports SHM/NET or indirect transport** → inspect
+  the guest topology, identity ROM, host ACS state, RCCL environment and
+  version. Do not force a transport to bypass a failure. See
+  [44-rccl-validation.md](44-rccl-validation.md). Missing or unfamiliar logs
+  are inconclusive, not proof of SHM fallback.
 - **`-110` / "writing beyond doorbell aperture" / ring test failed**
   → doorbell BAR unassigned (its slot fell outside the forced window).
   Regenerate the complete bundle with gen-vm-args.py; check the actual BAR
@@ -55,3 +57,8 @@
   reviewed VM config and ROM hash with the generated bundle. Regenerate,
   rebuild, seal and verify offline as required. Do not edit hashes or
   bypass the hook. See [32-generator.md](32-generator.md).
+- **RCCL numerical failure, missing final receipt or timeout** → stop the
+  validation. Review rank/trial diagnostics, raw HIP results and the current
+  mapping. Do not use reported bandwidth or start serving. The CPU control
+  group aggregates all ranks' numerical results; a nonzero worker/launcher
+  exit is a failure. See [44-rccl-validation.md](44-rccl-validation.md).
