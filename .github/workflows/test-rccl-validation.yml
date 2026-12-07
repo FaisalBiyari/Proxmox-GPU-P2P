@@ -1,17 +1,6 @@
 name: test-rccl-validation
 on:
-  push:
-    paths:
-      - 'scripts/rccl*'
-      - 'tests/test_rccl_validation.py'
-      - 'tests/rccl_gloo_smoke.py'
-      - '.github/workflows/test-rccl-validation.yml'
-  pull_request:
-    paths:
-      - 'scripts/rccl*'
-      - 'tests/test_rccl_validation.py'
-      - 'tests/rccl_gloo_smoke.py'
-      - '.github/workflows/test-rccl-validation.yml'
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
