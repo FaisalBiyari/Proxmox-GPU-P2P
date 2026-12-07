@@ -1,5 +1,13 @@
 # 40 · Validation ladder — each rung gates the next
 
+For an actual hardware qualification campaign, follow the complete
+[49-hardware-qualification.md](49-hardware-qualification.md) protocol and
+[qualification-report-template.md](qualification-report-template.md).
+The ladder below is per VM and per boot; it is not the complete host
+installation, concurrent-set, service or restoration qualification.
+No physical configuration is currently qualified against the hardened
+revision; see [../COMPATIBILITY.md](../COMPATIBILITY.md).
+
 1. **Firmware decisions** (host, after `qm start`)
    In a fresh per-VM firmware debug log, require `PCI: P2P PASS:` and no
    `P2P REFUSE` or `P2P DISABLED`. Compare every fixed BAR and bridge
@@ -41,7 +49,8 @@
 
 ## If a rung fails
 → docs/50-troubleshooting.md (symptom table). Do not "benchmark anyway":
-every silent-fallback mode in this stack reports success while slower.
+some fallback modes can report numerical success despite different transport
+or performance. A refusal or incomplete gate is not qualification.
 
 ## Operational note
 Run validation rungs 4–5 with the GPUs otherwise **idle**: a raw P2P harness
