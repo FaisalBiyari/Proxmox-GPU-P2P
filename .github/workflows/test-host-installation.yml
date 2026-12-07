@@ -18,9 +18,9 @@ jobs:
           for f in hooks/*.sh scripts/*.sh; do bash -n "$f"; done
           python3 scripts/install-host.py --help
       - name: Exercise isolated root-owned transaction fixtures
-        run: sudo /usr/bin/python3 -m unittest discover -s tests -p test_install_host.py -v
+        run: sudo /usr/bin/python3 -I scripts/run-ci-tests.py --root-fixtures
       - name: Unprivileged installation preflight tests
-        run: python3 -m unittest discover -s tests -p test_install_host.py -v
+        run: python3 -m unittest discover -s tests -p test_install_host.py -k Maintenance -v
       - name: Verify systemd unit syntax with stub PVE dependencies
         run: |
           sudo install -m 0755 /usr/bin/true /usr/local/sbin/gpu-p2p-acs-clear.sh
