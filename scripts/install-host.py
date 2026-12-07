@@ -166,13 +166,15 @@ def locked(path):
 
 def check_services(runner=command):
     for unit in UNITS:
-        output = runner(["systemctl", "show", unit, "--property=LoadState,ActiveState,UnitFileState,Job"])
+        output = runner(["systemctl", "show", unit, "--property=LoadState,ActiveState,UnitFileState,Job,FragmentPath,DropInPaths"])
         fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
         require(fields.get("LoadState") in ("loaded", "not-found")
                 and fields.get("ActiveState") in ("inactive", "failed")
                 and fields.get("UnitFileState") in ("", "disabled", "static")
-                and fields.get("Job", "") in ("", "0"),
-                f"{unit}: disable and stop service, clear queued jobs before maintenance")
+                and fields.get("Job", "") in ("", "0")
+                and not fields.get("DropInPaths", "")
+                and fields.get("FragmentPath", "") in ("", f"/etc/systemd/system/{unit}"),
+                f"{unit}: disable and stop service, clear queued jobs and review unit overrides before maintenance")
     # Explicitly require a functioning PVE config filesystem, not an empty
     # directory left behind by a failed cluster service.
     require(runner(["systemctl", "is-active", "pve-cluster.service"]).strip() == "active",
@@ -239,7 +241,7 @@ class Store:
         require(all(e["after"] is not None for e in m["entries"]), "missing install snapshot")
         return directory, m
 
-    def stage(self, sources):
+    def stage(self, sources, adopt=False):
         require(not exists(self.pending), "pending transaction; use recover")
         previous = self.token()
         if previous:
@@ -258,6 +260,9 @@ class Store:
             dest = self.dest(name)
             safe_dir(dest.parent, create=True)
             before = identity(dest)
+            if previous is None and name != CONF and before is not None:
+                require(adopt or before == {"sha256": sha(sources[name]), "mode": mode},
+                        f"existing untracked file {name}; review and use --adopt-existing to back it up")
             raw = None
             if before is not None:
                 raw, _ = read(dest)
@@ -332,6 +337,8 @@ class Store:
 
 
 def no_attached_hooks(guard, runner=command):
+    # Do not leave a raw identity-ROM VM configuration behind when its
+    # guard/tools are removed. The administrator restores VM config first.
     for path in guard.VM_CONFIGS.glob("*.conf"):
         vmid = path.stem
         if guard.VMID.fullmatch(vmid):
@@ -340,6 +347,10 @@ def no_attached_hooks(guard, runner=command):
                 require(not any("vm-guard.sh" in line for line in text.splitlines()
                                 if line.startswith("hookscript:")),
                         f"VM {vmid}: detach project hook explicitly before rollback/recovery")
+                require(not any(any(tag in line for tag in ("seabios-p2p", "x3130-upstream",
+                                "xio3130-downstream", "proxmox-gpu-p2p"))
+                                for line in text.splitlines() if line.startswith("args:")),
+                        f"VM {vmid}: restore ordinary VM arguments before rollback/recovery")
 
 
 def maintenance(guard, recovery, acs):
@@ -362,6 +373,7 @@ def source_files(guard):
         data[name] = raw
     guard.validate_config(guard.read_config(data[CONF].decode()))
     if exists(Path(CONF)):
+        safe_dir(Path(CONF).parent)
         raw, _ = read(Path(CONF))
         guard.validate_config(guard.read_config(raw.decode()))
     return data
@@ -370,10 +382,13 @@ def source_files(guard):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("status", "install", "rollback", "recover"))
+    p.add_argument("--adopt-existing", action="store_true",
+                   help="first install only: explicitly adopt and snapshot existing host files")
     p.add_argument("--maintenance", action="store_true",
                    help="confirm all VMs/workloads stopped, autostart/HA and competing operations excluded")
     args = p.parse_args()
     require(os.geteuid() == 0, "root required")
+    require(not args.adopt_existing or args.action == "install", "--adopt-existing requires install")
     if args.action == "status" and not exists(STATE):
         print("No installer history")
         return
@@ -398,7 +413,9 @@ def main():
             token, phase = marker["id"], "before"
         elif args.action == "install":
             require(not exists(store.pending), "pending transaction; recover first")
-            token = store.stage(source_files(guard))
+            require(not args.adopt_existing or store.token() is None,
+                    "--adopt-existing is only valid before the first tracked installation")
+            token = store.stage(source_files(guard), adopt=args.adopt_existing)
             store.begin(token, "install")
             phase = "after"
         else:
@@ -411,7 +428,10 @@ def main():
         # refuse while they remain attached. Do not change VM config here.
         if args.action == "recover":
             no_attached_hooks(guard)
-        new = store.finish(token, phase, lambda: command(["systemctl", "daemon-reload"]))
+        def reload_units():
+            command(["systemctl", "daemon-reload"])
+            check_services()
+        new = store.finish(token, phase, reload_units)
         print(f"Host file transaction complete: {token}; installed head={new}")
         print("Configuration retained; no hooks attached, services enabled or PCI changes performed.")
 
