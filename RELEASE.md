@@ -120,8 +120,14 @@ Prefer a new, source-only release of the reviewed commit. Require:
 - Historical cleanup and history review, as above.
 - All required CI jobs passing at the exact candidate revision.
 - Resolved licensing/third-party notice review (LICENSING.md).
-- Recorded hardware qualification and explicit supported configurations.
-- Reviewed README, safety warnings, limitations and changelog.
+- Recorded hardware qualification at the exact reviewed candidate revision,
+  following [docs/49-hardware-qualification.md](docs/49-hardware-qualification.md),
+  a reviewed private [report](docs/qualification-report-template.md), and
+  explicit supported configurations in [COMPATIBILITY.md](COMPATIBILITY.md).
+  No configuration is currently marked qualified. Do not publish historical
+  results as evidence of current hardware qualification. Optional paths not
+  tested remain unqualified and disabled.
+- Reviewed README, safety warnings, limitations and [changelog](CHANGELOG.md).
 - A new version tag fixed to the approved commit, never reused or moved.
 - A signed tag or independently verified release signature/attestation,
   with trust and verification instructions if binaries will be published.
