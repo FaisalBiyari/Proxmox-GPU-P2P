@@ -76,7 +76,8 @@ def parser():
 
 
 def private_key(path, uid):
-    require(path.is_absolute(), "API key file must be an absolute path")
+    require(path.is_absolute() and ".." not in path.parts,
+            "API key file must use an absolute path without parent traversal")
     # A private file in an untrusted writable directory can be replaced.
     for parent in path.parents:
         info = parent.lstat()
@@ -123,7 +124,8 @@ def launch(args, venv, env, uid):
     clean = dict(env)
     for name in ("VLLM_API_KEY", "NCCL_DEBUG_FILE", "VLLM_CONFIGURE_LOGGING",
                  "VLLM_LOGGING_CONFIG_PATH", "PYTHONPATH", "PYTHONHOME",
-                 "VLLM_TORCH_PROFILER_DIR", "VLLM_RPC_BASE_PATH"):
+                 "VLLM_TORCH_PROFILER_DIR", "VLLM_RPC_BASE_PATH", "HF_TOKEN",
+                 "HUGGING_FACE_HUB_TOKEN"):
         clean.pop(name, None)
     clean.update({
         "VLLM_SERVER_DEV_MODE": "0", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0",
@@ -149,6 +151,21 @@ def launch(args, venv, env, uid):
     return argv, clean, key
 
 
+def preflight(argv, env, python, runner=subprocess.run):
+    require("VLLM_API_KEY" not in env, "credential must not be passed to preflight")
+    # Confirm the actual installed CLI supports the security options; no
+    # silent fallbacks to older flags or an unauthenticated server.
+    help_text = runner([argv[0], "serve", "--help=all"], env=env,
+                               check=True, timeout=90, capture_output=True, text=True).stdout
+    for option in ("--api-key", "--disable-fastapi-docs", "--no-enable-log-requests",
+                   "--allowed-origins", "--load-format", "--distributed-executor-backend",
+                   "--disable-custom-all-reduce"):
+        require(option in help_text, f"installed vLLM CLI missing {option}; review version compatibility")
+    # Preflight in a disposable process, before adding the server credential.
+    runner([python, "-I", "-c", RUNTIME_CHECK], env=env,
+                   check=True, timeout=90)
+
+
 def main():
     args = parser().parse_args()
     os.umask(0o077)
@@ -163,17 +180,7 @@ def main():
         print(shlex.join(argv))
         print("API key validated, not printed. Plan only: no GPU/runtime qualification.")
         return 0
-    # Confirm the actual installed CLI supports the security options; no
-    # silent fallbacks to older flags or an unauthenticated server.
-    help_text = subprocess.run([argv[0], "serve", "--help=all"], env=env,
-                               check=True, timeout=90, capture_output=True, text=True).stdout
-    for option in ("--api-key", "--disable-fastapi-docs", "--no-enable-log-requests",
-                   "--allowed-origins", "--load-format", "--distributed-executor-backend",
-                   "--disable-custom-all-reduce"):
-        require(option in help_text, f"installed vLLM CLI missing {option}; review version compatibility")
-    # Preflight in a disposable process, before adding the server credential.
-    subprocess.run([sys.executable, "-I", "-c", RUNTIME_CHECK], env=env,
-                   check=True, timeout=90)
+    preflight(argv, env, sys.executable)
     env["VLLM_API_KEY"] = key
     print("Starting vLLM in foreground; startup is not readiness or P2P proof.", flush=True)
     os.execve(argv[0], argv, env)
