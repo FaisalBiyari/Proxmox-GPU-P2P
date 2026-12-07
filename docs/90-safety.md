@@ -8,9 +8,10 @@ The reference lab addresses and ROM are not portable defaults.
 1. **NEVER write config space of a live, driver-bound (esp. vfio-bound) GPU**
    from the host with raw `setpci`. On AMD datacenter GPUs this can wedge the
    PSP kernel driver: `PSP load kdb failed!`, `psp reg (0x16080) wait timed
-   out`. A **warm reboot does not heal it** — full chassis power-cycle
-   (SMC off/on) is required. Some GPUs did not come back from repeated
-   experiments at all (parked permanently).
+   out`. In earlier experiments warm reboot did not always recover devices;
+   a controlled full chassis power cycle may be necessary. Repeated unsafe
+   experiments were associated with persistent GPU failures. Preserve
+   diagnostics and use the approved offline recovery plan.
 2. **Do not reset affected GPUs.** The guard refuses enabled Linux
    `reset_method` entries, ambiguous reset interfaces, and nonempty legacy
    `reset_available` (if present). It requires existing vfio-pci binding and
@@ -23,9 +24,11 @@ The reference lab addresses and ROM are not portable defaults.
 4. **Every host reboot**: apply the explicitly approved ACS policy with
    affected VMs stopped, and verify using `acs-clear.sh --from-conf --check`.
    Never assume a universal control word. See [36-acs-policy.md](36-acs-policy.md).
-5. **Verify before benchmark**: `verify-identity.sh` + `peer3` `wrong=0`.
-   A mis-mapped identity BAR still produces fast copies — of your data, into
-   nowhere (or the wrong GPU). Bandwidth alone proves nothing.
+5. **Verify before benchmark**: require the complete host bundle, firmware
+   readback, current-boot guest identity, raw numerical, RCCL numerical and
+   separate transport evidence gates in [40-validation.md](40-validation.md).
+   Incorrect peer mappings can corrupt memory or access unintended devices;
+   fast transfers alone prove neither correctness nor routing.
 6. **BIOS/firmware quirks**: some platforms refuse BAR assignment under hot
    ports at cold boot (optional recovery; see [37-bar-recovery.md](37-bar-recovery.md)). Others lock BAR sizes —
    check `lspci -vv` Resource Status windows are all `[size=...]` assigned.
@@ -48,10 +51,20 @@ The reference lab addresses and ROM are not portable defaults.
   rescan. Failures block managed starts. See [37-bar-recovery.md](37-bar-recovery.md).
 
 ## Recovery ladder (when something is wrong)
-1. Wrong bandwidth but works → check ACS (rule 4), then verify (rule 5).
-2. GPU won't bind in guest, `error -110` / doorbell messages → BAR2 slot
-   outside window → regenerate (gen-vm-args.py), rebuild ROM.
-3. `PSP kdb` / `timed out` in guest dmesg → cold power-cycle the host
-   (plan for it: out-of-band console or physical access).
-4. Host won't boot after cmdline/BIOS changes you made → that's on you; keep
-   IPMI/serial access during experiments.
+1. Unexpected bandwidth or transport → stop qualification and review the
+   current map, ACS readback, runtime logs and matched baseline; do not
+   change registers or routing policy under a running VM.
+2. GPU initialization failure, `error -110` or doorbell diagnostics →
+   investigate the actual BAR and bridge-window agreement and driver state.
+   Rebuild/regenerate only after identifying the mismatch offline.
+3. PSP timeouts, stuck processes or missing devices → stop additional GPU
+   operations, preserve evidence and use the approved offline recovery plan.
+   A cold power cycle may be necessary. Never force PCI removal to recover
+   a blocked process.
+4. If the host fails to boot, use the independent console and reviewed
+   recovery path. Restore the known-good configuration with workloads
+   stopped; do not discard outstanding recovery state to bypass refusal.
+
+Follow [49-hardware-qualification.md](49-hardware-qualification.md) for the
+explicit maintenance, evidence and restoration gates. Do not intentionally
+induce missing BARs, illegal DMA or ownership violations to test the guard.
