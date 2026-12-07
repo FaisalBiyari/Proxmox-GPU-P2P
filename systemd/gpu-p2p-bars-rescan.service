@@ -1,13 +1,20 @@
 [Unit]
 Description=Verify or explicitly recover dedicated GPU BAR assignments
+Requisite=pve-cluster.service
 After=local-fs.target pve-cluster.service systemd-udev-trigger.service
 Before=gpu-p2p-acs-clear.service pve-guests.service
-# This service is optional and must not be enabled before host qualification.
-# Enabled recovery is gated by boot/config-bound readiness in ACS and the hook.
+AssertPathExists=!/var/lib/proxmox-gpu-p2p/installer/pending.json
+# Optional; never pulled in automatically by the ACS unit.
+# A failed recovery remains a managed-VM interlock, not a fleet-wide gate.
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+User=root
+Group=root
+UMask=0077
 ExecStart=/usr/local/sbin/gpu-p2p-bars-rescan.sh
 TimeoutStartSec=300
+TimeoutStopSec=30
+KillMode=control-group
 [Install]
 WantedBy=multi-user.target
