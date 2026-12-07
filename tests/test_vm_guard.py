@@ -113,6 +113,7 @@ class HostTests(unittest.TestCase):
         self.states = {}
         self.calls = []
         self.fail_acs = False
+        self.fail_bundle = False
         self.set_vm("1003", A)
         self.set_vm("1002", B)
 
@@ -132,6 +133,10 @@ class HostTests(unittest.TestCase):
 
     def runner(self, argv):
         self.calls.append(argv)
+        if g.GENERATOR in argv[:3]:
+            if self.fail_bundle:
+                raise subprocess.CalledProcessError(1, argv)
+            return "Bundle verification PASS\n"
         if argv[0] == g.ACS:
             if self.fail_acs:
                 raise subprocess.CalledProcessError(1, argv)
@@ -290,6 +295,20 @@ class HostTests(unittest.TestCase):
         self.set_vm("1003", None)
         self.views["1003"] = ["hostpci0: 26:00,pcie=1\n"] * 2
         with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_bundle_failure_blocks_acs(self):
+        self.fail_bundle = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.guard()
+        self.assert_no_acs()
+
+    def test_complete_owner_set_required(self):
+        aux = "0000:28:00.0"
+        self.data["GPUS"] += " " + aux
+        self.data["SET_A"] += " " + aux
+        with self.assertRaisesRegex(g.Refuse, "complete registered GPU set"):
             self.guard()
         self.assert_no_acs()
 

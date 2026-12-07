@@ -7,6 +7,7 @@ A later host generator may emit this format; never invent missing BAR metadata.
 """
 import argparse
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -24,7 +25,7 @@ def require(ok, message):
 
 def integer(value, name, limit=U64):
     if isinstance(value, str):
-        require(value.startswith("0x") and len(value) <= 18, f"{name}: expected hex string")
+        require(re.fullmatch(r"0x[0-9a-fA-F]{1,16}", value), f"{name}: expected hex string")
         try:
             value = int(value, 16)
         except ValueError as exc:
@@ -64,7 +65,7 @@ def parse(profile):
                 and within(lo, lo + size, g["lo"], g["hi"] - g["lo"]),
                 f"GPU {i}: invalid/overlapping window")
         for bar, length in (("bar0", "size0"), ("doorbell", "db_size")):
-            require(power2(g[length]) and g[bar] % g[length] == 0
+            require(power2(g[length]) and g[length] >= 4096 and g[bar] % g[length] == 0
                     and within(g["lo"], g["hi"], g[bar], g[length]),
                     f"GPU {i}: invalid {bar} size/alignment/containment")
         require(g["bar0"] + g["size0"] <= g["doorbell"]

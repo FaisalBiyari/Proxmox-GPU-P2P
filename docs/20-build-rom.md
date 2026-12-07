@@ -11,19 +11,10 @@ new firmware revision.
 
 ## Generate on the actual Proxmox host
 
-With the affected VMs stopped, review the host ownership and topology.
-Use assigned, verified 64-bit prefetchable BARs and exact metadata:
-
-```sh
-python3 scripts/gen-vm-args.py --gpus <comma-separated-full-BDFs> \
-    --vmid <VMID> --profile-out profile.json \
-    --rom /var/lib/vz/template/qemu/seabios-p2p-<VMID>.bin
-```
-
-Replace placeholders. Keep the profile, matching arguments and host GPU
-order together. Use separate profiles and ROM paths for each owner set.
-The generator has a new interface; full generator qualification is a
-separate correction. Do not guess BAR sizes or reuse another host's map.
+Follow [32-generator.md](32-generator.md) to generate the complete reviewed
+per-VM bundle in /etc/proxmox-gpu-p2p/<VMID>. Use the actual registered owner
+set, assigned BARs and reviewed guest memory constraints. Keep profile.json,
+p2p-profile.h, host map and QEMU arguments together. Do not guess metadata.
 
 ## Build
 
@@ -43,6 +34,7 @@ make PYTHON=python3 -j1
 sha256sum out/bios.bin
 ```
 
+Compare the compiled header against the generated bundle's p2p-profile.h.
 Do not hand-edit unified diff hunks. The compiler validates profile schema,
 range alignment, overflow, containment and overlap before emitting a
 separate header. Serial configuration and compilation address the observed
@@ -60,12 +52,14 @@ is not a generic deployment ROM.
 
 With affected workloads stopped and console access, retain the previous
 working ROM and config for rollback. Install only a reviewed host-specific
-ROM at its unique configured path. Match the exact generated topology.
+ROM at its unique configured path. Seal the ROM digest and verify the
+bundle and both VM configuration views per [32-generator.md](32-generator.md).
+Match the exact generated topology.
 Firmware determines the high aperture start; upstream QEMU exposes
 pci-hole64-start as read-only. Verify actual PVE/QEMU resource and ACPI
 behavior with the matching configurable pci-hole64-size.
 
-Use a fresh per-VM debugcon log (set a unique log path). Require
+Use the generated per-VM debugcon path and a fresh log. Require
 `PCI: P2P PASS: fixed allocation and readback complete`, compare all
 fixed BARs and bridge windows against the profile and check for
 `P2P REFUSE` or `P2P DISABLED`. Missing PASS or a mismatch is a failed

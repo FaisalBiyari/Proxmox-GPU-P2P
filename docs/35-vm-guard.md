@@ -22,8 +22,8 @@ Separate PCI functions in the same slot may not be assigned to different
 VMs. The current guard accepts explicit native hostpci BDF lists (including
 short addresses, semicolon lists and all-functions slots), and raw QEMU
 -device vfio-pci,host=... arguments for ownership discovery. The supported
-identity-ROM deployment still uses the generated raw QEMU topology; native
-hostpci preparation and its reset behavior are not qualified by this check.
+identity-ROM deployment requires the complete generated raw QEMU topology;
+native hostpci is not accepted for managed startup by bundle validation.
 Unresolved PCI mappings, mediated devices, custom QEMU -readconfig/-set
 arguments and indirect VFIO assignments are refused rather than ignored.
 All local VM configurations must be readable, including current and pending
@@ -53,6 +53,8 @@ configuration. From the repository root, as root, install:
 install -d -m 0755 /var/lib/vz/snippets
 install -o root -g root -m 0755 hooks/vm-guard.py /usr/local/sbin/gpu-p2p-vm-guard.py
 install -o root -g root -m 0755 hooks/vm-guard.sh /var/lib/vz/snippets/vm-guard.sh
+install -o root -g root -m 0755 scripts/gen-vm-args.py /usr/local/sbin/gen-vm-args.py
+install -o root -g root -m 0755 scripts/compile-rom-profile.py /usr/local/sbin/compile-rom-profile.py
 install -o root -g root -m 0755 scripts/gpu-p2p-acs.py /usr/local/sbin/gpu-p2p-acs.py
 install -o root -g root -m 0755 scripts/acs-clear.sh /usr/local/sbin/acs-clear.sh
 qm set <VMID> --hookscript local:snippets/vm-guard.sh
@@ -62,8 +64,9 @@ Replace <VMID> with the configured ID; repeat for every managed VM. The storage
 must allow snippets; adapt the path/volume ID to the actual snippets storage.
 The commands assume Python 3.9+ (as available on the supported PVE platform),
 and that /etc/gpu-p2p.conf is installed and reviewed, including explicit ACS
-approval per [36-acs-policy.md](36-acs-policy.md). Install both hook
-files together. Do not manually invoke pre-start on a running VM.
+approval per [36-acs-policy.md](36-acs-policy.md). Install all companions
+together and generate, build, seal and verify the per-VM bundle as in
+[32-generator.md](32-generator.md) before registering the hook. Do not manually invoke pre-start on a running VM.
 
 ## Behavior and boundaries
 
@@ -73,7 +76,12 @@ ownership removes the race among cooperating VM starts without preventing
 separate sets from running concurrently. Current and pending configuration
 claims are checked for all local VMs, and live QEMU command lines are inspected
 for devices retained after configuration edits. Failure to read the inventory,
-status or a running process is a refusal. The ACS helper receives only this
+status or a running process is a refusal. The complete registered set must
+be claimed. Before ACS, the hook verifies the root-owned deployment bundle
+at /etc/proxmox-gpu-p2p/<VMID>, current host resources, both VM config views
+and the sealed ROM digest. Missing/stale data fails closed. The hook does
+not run qm showcmd (PVE may activate storage); explicitly inspect that in
+maintenance. The ACS helper receives only this
 VM's claimed GPUs, selecting its entire owner set rather than the whole
 fleet. Shared upstream bridges remain refused. ACS approval, readback and
 restoration are documented in [36-acs-policy.md](36-acs-policy.md).

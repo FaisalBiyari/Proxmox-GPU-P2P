@@ -12,3 +12,6 @@ rescan-ready.json
 rescan-recovery.json
 __pycache__/
 *.pyc
+
+# Generated deployment artifacts (never commit live host bundles)
+/deployment-bundles/

@@ -7,10 +7,11 @@
   See [36-acs-policy.md](36-acs-policy.md).
 - **`via SHM/direct` in NCCL_DEBUG** → guest topology: GPUs not siblings
   (virtual switch args missing) or wrong ROM (no `P2P` lines in
-  /tmp/p2p-sea.log). `lspci -t` in guest must show one common upstream.
+  the per-VM firmware log). `lspci -t` in guest must show one common upstream.
 - **`-110` / "writing beyond doorbell aperture" / ring test failed**
   → doorbell BAR unassigned (its slot fell outside the forced window).
-  Regenerate with gen-vm-args.py; check its window math for your strides.
+  Regenerate the complete bundle with gen-vm-args.py; check the actual BAR
+  metadata and reviewed guest aperture bounds per docs/32-generator.md.
 - **`PSP load kdb failed` / `psp reg (0x16080) wait timed out`**
   → firmware inconsistent (inconsistent BAR/window maps) or out-of-band
   config writes. Cold power-cycle; verify tables came from one generator run.
@@ -48,3 +49,7 @@
 - **Firmware logs P2P REFUSE or P2P DISABLED** → stop the VM. Review the
   exact profile, PCI topology, BAR sizes, aperture and ROM path. Never
   bypass refusal or benchmark a disabled ROM.
+- **Bundle verification refusal** → compare current host sysfs, ownership,
+  reviewed VM config and ROM hash with the generated bundle. Regenerate,
+  rebuild, seal and verify offline as required. Do not edit hashes or
+  bypass the hook. See [32-generator.md](32-generator.md).

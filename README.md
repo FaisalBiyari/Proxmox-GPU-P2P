@@ -54,13 +54,14 @@ changes require explicit host-specific authorization. The historical lab
 inventory is separate in `examples/reference-lab.conf`; never install it
 unchanged or copy its addresses onto another host.
 
-1. **Preflight** (host): GPUs' BAR0 assigned & equal strides; IOMMU on;
+1. **Preflight** (host): GPUs' BAR0 and doorbell BARs assigned; IOMMU on;
    `dmesg` healthy — `docs/30-vm-config.md`. If firmware leaves BARs
    unassigned, use the explicitly opt-in [BAR recovery procedure](docs/37-bar-recovery.md)
    before generating the map or applying ACS.
 2. **Generate your map** (host):
-   `python3 scripts/gen-vm-args.py --gpus <bdfs> --vmid <id> --profile-out profile.json --rom <absolute-per-VM-ROM-path>`
-   → validated JSON firmware profile and matching QEMU args. *Never hand-copy addresses.*
+   Follow [docs/32-generator.md](docs/32-generator.md) to generate a reviewed
+   per-VM deployment bundle, with actual host and guest constraints.
+   *Never hand-copy addresses.*
 3. **Build the ROM**: [docs/20-build-rom.md](docs/20-build-rom.md), using
    the generated profile header. The default build is inert; CI images and
    historical release assets are not generic deployment ROMs.
@@ -68,8 +69,9 @@ unchanged or copy its addresses onto another host.
    for explicit bridge approval, dry-run, apply and restoration. Enable the
    boot unit only after qualification; order it after PCI rescans.
 5. **Configure the VM**: args from step 2, both guard components installed and
-   registered per [docs/35-vm-guard.md](docs/35-vm-guard.md); pre-bind GPUs to
-   vfio-pci with workloads stopped
+   registered per [docs/35-vm-guard.md](docs/35-vm-guard.md); install the
+   reviewed set-specific ROM, seal its digest, verify the deployment bundle
+   and effective VM configuration, and pre-bind GPUs with workloads stopped
 6. **Boot & verify** (guest): `scripts/verify-identity.sh <bus:addr …>` → PASS
 7. **Prove it**: build `scripts/peer3.cu` (`hipcc`) → all pairs high &
    `wrong=0`; run `scripts/rccl-check.py` → `via P2P/IPC`

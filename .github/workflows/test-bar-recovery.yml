@@ -4,6 +4,8 @@ on:
     paths:
       - 'scripts/gpu-p2p-bars-rescan.*'
       - 'scripts/gpu-p2p-acs.py'
+      - 'scripts/gen-vm-args.py'
+      - 'scripts/compile-rom-profile.py'
       - 'hooks/**'
       - 'tests/**'
       - 'etc/gpu-p2p.conf'
@@ -13,6 +15,8 @@ on:
     paths:
       - 'scripts/gpu-p2p-bars-rescan.*'
       - 'scripts/gpu-p2p-acs.py'
+      - 'scripts/gen-vm-args.py'
+      - 'scripts/compile-rom-profile.py'
       - 'hooks/**'
       - 'tests/**'
       - 'etc/gpu-p2p.conf'
@@ -32,6 +36,6 @@ jobs:
       - name: Syntax checks
         run: |
           bash -n scripts/gpu-p2p-bars-rescan.sh
-          python3 -m py_compile scripts/gpu-p2p-bars-rescan.py scripts/gpu-p2p-acs.py hooks/vm-guard.py tests/test_bar_recovery.py
+          python3 -m py_compile scripts/gpu-p2p-bars-rescan.py scripts/gpu-p2p-acs.py hooks/vm-guard.py scripts/gen-vm-args.py scripts/compile-rom-profile.py tests/test_bar_recovery.py tests/test_gen_vm_args.py
       - name: All host safety regression tests
         run: python3 -m unittest discover -s tests -v

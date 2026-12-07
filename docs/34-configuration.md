@@ -32,8 +32,10 @@ GPUS, and PCI slots cannot be shared between owners. Use full lowercase BDFs.
 GPU_REGEX must match the reviewed device identities. Review the optional
 BAR size and recovery settings per [37-bar-recovery.md](37-bar-recovery.md)
 and the ACS allowlists per [36-acs-policy.md](36-acs-policy.md).
-Generate the ROM and arguments specifically for this host; the historical
-lab ROM is not a generic image.
+Generate, build, seal and verify a per-VM deployment bundle as in
+[32-generator.md](32-generator.md). The historical lab ROM is not a generic
+image. The pre-start hook requires a matching sealed bundle for every
+managed VM.
 
 Validate offline:
 
@@ -77,7 +79,8 @@ Back up existing config and scripts and migrate with affected workloads
 stopped. Retain verified host-specific settings; do not overwrite them
 with the empty template. Add P2P_ENABLED=YES only after review. The legacy
 BAR0_ROOTPORT value is obsolete; remove it and use explicit per-set
-recovery manifests if needed. Install companion scripts together.
+recovery manifests if needed. Install companion scripts together and
+regenerate a sealed deployment bundle for each managed VM.
 
 To deactivate, stop affected VMs, prevent automatic starts, disable the
 optional services, restore recorded ACS state while retaining the original

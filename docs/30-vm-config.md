@@ -4,7 +4,7 @@
 - Start with the inert template and [34-configuration.md](34-configuration.md).
   Review and populate the actual host configuration, not the lab addresses.
 - IOMMU on (`amd_iommu=on iommu=pt`; verify `dmesg | grep -Ei 'AMD-Vi|DMAR'`).
-- GPUs' BAR0 **assigned and equal** (`cat /sys/bus/pci/devices/*/resource`
+- GPUs' BAR0 and doorbell BARs **assigned and valid** (`cat /sys/bus/pci/devices/*/resource`
   line 1 for each; none may be `0x0`).
 - **Firmware BAR quirk**: some platforms (our Mac Pro 2019) leave the switch
   chain's BARs unassigned at cold boot. Optional recovery is disabled by
@@ -16,14 +16,14 @@
   managed VM startup.
 - Kernel: stock distro/PVE kernels are fine — **no custom kernel needed**.
 
-## Generate your config (the only sanctioned way to get numbers)
-```
-python3 scripts/gen-vm-args.py --gpus <full-BDFs> --vmid <id> --profile-out profile.json --rom <absolute-per-VM-ROM-path>
-```
-Outputs: validated JSON profile (→ 20-build), `args:` line, preflight checklist.
-The generator solves the window algebra (identity containment + doorbell
-slots + disjointness) and refuses unsolvable layouts instead of booting a
-broken one.
+## Generate your config
+
+Follow [32-generator.md](32-generator.md) to generate a complete per-VM
+bundle using the registered owner set, reviewed guest physical address
+width and reserved-memory bound. The solver checks aligned doorbell
+placements and nonoverlapping windows; it refuses unsolvable layouts.
+Build and seal the ROM, then verify both VM configuration views and the
+effective QEMU command before startup.
 
 ## VM args (what the generator emits, and why each piece)
 - `-bios .../seabios-p2p-<VMID>.bin` — reviewed set-specific ROM
@@ -33,7 +33,7 @@ broken one.
 - `-device x3130-upstream` + `xio3130-downstream` ×N + `vfio-pci,bus=dspN` —
   the virtual switch (theory: docs/10; chassis trap: scripts/chassis-check.sh)
 - `rombar=0` on each vfio device — VBIOS ROM BAR is noise for compute
-- `-debugcon file:/tmp/p2p-sea.log -global isa-debugcon.iobase=0x402` —
+- `-debugcon file:/var/log/proxmox-gpu-p2p/vm-<VMID>.log -global isa-debugcon.iobase=0x402` —
   ROM decision log; the cheapest verification you will ever get.
 
 ## ACS policy (host)
@@ -46,7 +46,7 @@ Install and register both hook components according to [35-vm-guard.md](35-vm-gu
 Configure a unique owner per GPU set and pre-bind the GPU functions to vfio-pci
 with workloads stopped. The guard refuses unsafe or ambiguous starts; it does
 not detach host drivers automatically. The generated raw QEMU topology is the
-qualified deployment shape; native PCI mappings/hotplug are not qualified.
+intended deployment shape (physical qualification pending); native PCI mappings/hotplug are not qualified.
 
 ## Guest
 - Linux with amdgpu; `scripts/verify-identity.sh` must PASS before anything.

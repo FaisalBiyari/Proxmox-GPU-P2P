@@ -30,6 +30,8 @@ RESCAN_PENDING = "rescan-recovery.json"
 RESCAN_READY = "rescan-ready.json"
 QM = "/usr/sbin/qm"
 ACS = "/usr/local/sbin/acs-clear.sh"
+GENERATOR = "/usr/local/sbin/gen-vm-args.py"
+BUNDLES = Path("/etc/proxmox-gpu-p2p")
 BDF = re.compile(r"(?:(?P<domain>[0-9a-f]{4}):)?(?P<bus>[0-9a-f]{2}):(?P<slot>[0-9a-f]{2})(?:\.(?P<func>[0-7]))?", re.I)
 VMID = re.compile(r"[1-9][0-9]{2,8}")
 
@@ -320,7 +322,7 @@ def run(argv):
     # Check exit codes and use bounded commands. In particular, a failed
     # qm status/config or ACS helper must never turn into a successful start.
     result = subprocess.run(argv, check=True, capture_output=True, text=True,
-                            timeout=180 if argv[0] == ACS else 30,
+                            timeout=180 if argv[0] == ACS else 90 if GENERATOR in argv[:3] else 30,
                             env={**os.environ, "LC_ALL": "C"})
     if result.stderr:
         print(result.stderr.rstrip(), file=sys.stderr)
@@ -524,7 +526,8 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
             "explicit ACS isolation risk acceptance required for managed GPU startup")
     require_rescan_ready(data, pci)
     claimed = current_functions & set(owners)
-    require(bool(claimed), "managed auxiliary PCI function claimed without its configured GPU")
+    require(claimed == {g for g, v in owners.items() if v == vmid},
+            "managed VM must claim its complete registered GPU set")
     # Reserve each configured slot to a single owner even when that owner
     # is stopped. This removes the check-running/start race between
     # cooperating VMs without holding a lock for their whole lifetime.
@@ -541,6 +544,13 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
     check_separate_chains(pci, owners)
     for function in sorted(current_functions):
         check_device(pci, function, pattern if function in owners else None)
+    # Verify the sealed per-VM deployment bundle against the live host map
+    # and both PVE config views before touching ACS. Do not invoke showcmd
+    # from a hook (PVE may activate storage and acquire other resources).
+    verified = runner(["/usr/bin/python3", "-I", GENERATOR, "--vmid", vmid,
+                       "--verify-bundle", str(BUNDLES / vmid), "--check-vm"])
+    if verified:
+        print(verified.rstrip())
     # Do not call the fleet-wide --from-conf helper on each VM start.
     output = runner([ACS, "--gpus", ",".join(sorted(claimed))])
     if output:
