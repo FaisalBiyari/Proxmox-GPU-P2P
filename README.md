@@ -118,5 +118,6 @@ individual license notices. See [LICENSING.md](LICENSING.md),
 
 Do not distribute a ROM without its exact corresponding source and applicable
 notices. CI ROM packages are for private review only; the historical v1.0.0
-release is not cleared for public distribution. Release provenance and physical
-qualification are separate gates. No warranty — see safety doc.
+release is not cleared for public distribution. See [RELEASE.md](RELEASE.md)
+for the publication hold, historical asset cleanup, independent provenance
+verification and release gates. Physical qualification remains mandatory. No warranty — see safety doc.
