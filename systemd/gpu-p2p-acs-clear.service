@@ -1,12 +1,21 @@
 [Unit]
 Description=Apply explicitly approved ACS policy for dedicated GPU chains
-After=local-fs.target pve-cluster.service gpu-p2p-bars-rescan.service
+Requisite=pve-cluster.service
+After=local-fs.target pve-cluster.service systemd-udev-trigger.service gpu-p2p-bars-rescan.service
 Before=pve-guests.service
-# Ordering alone is not a safety gate; the pre-start hook checks again.
+AssertPathExists=!/var/lib/proxmox-gpu-p2p/installer/pending.json
+# Do not pull in optional destructive recovery or block unrelated guests.
+# The managed VM pre-start hook independently verifies current state.
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+User=root
+Group=root
+UMask=0077
 ExecStart=/usr/local/sbin/gpu-p2p-acs-clear.sh
 TimeoutStartSec=180
+TimeoutStopSec=30
+KillMode=control-group
+# No ExecStop: stopping a service must not restore ACS beneath a running VM.
 [Install]
 WantedBy=multi-user.target
