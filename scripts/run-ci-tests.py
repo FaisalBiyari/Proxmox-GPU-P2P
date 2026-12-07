@@ -17,7 +17,7 @@ MINIMUM = {
     "test_ci_gate": 6,
     "test_acs_policy": 32,
     "test_bar_recovery": 29,
-    "test_gen_vm_args": 29,
+    "test_gen_vm_args": 31,
     "test_guest_identity": 30,
     "test_install_host": 18,
     "test_licensing": 6,
