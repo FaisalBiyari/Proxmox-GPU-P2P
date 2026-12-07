@@ -5,12 +5,14 @@
    `P2P REFUSE` or `P2P DISABLED`. Compare every fixed BAR and bridge
    window to the reviewed profile. Missing or mismatched values = stop.
 
-2. **Kernel agreement** (guest)
-   `scripts/verify-identity.sh <bus:addr ...>` → resource0 == identity,
-   amdgpu bound ×N, dmesg free of doorbell/PSP/ring errors.
+2. **Guest PCI identity and kernel agreement** (guest)
+   Follow [41-guest-identity.md](41-guest-identity.md). Verify the version-2
+   manifest against the independently recorded host digest, requiring exit 0
+   and `VERIFY-IDENTITY: PASS`. Retain the report for the current boot.
 
-3. **HSA sees peers** (guest)
-   `rocm-smi --showproductname` lists all GPUs; dmesg: `kdb` count 0.
+3. **Compute enumeration** (guest)
+   Compare the ROCm-visible GPU PCI inventory to the verified KFD/DRM
+   mapping and manifest. A count alone is not a peer-access test.
 
 4. **Raw P2P numerical validation** (guest)
    Follow [42-raw-p2p.md](42-raw-p2p.md). Build with `hipcc -std=c++17 -O2 scripts/peer3.cu -o peer3`;
