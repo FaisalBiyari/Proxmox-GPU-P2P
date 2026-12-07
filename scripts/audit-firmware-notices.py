@@ -21,13 +21,14 @@ NOTICE = re.compile(
 )
 
 
-def inventory(root):
+def inventory(root, source_tree=None):
     root = root.resolve(strict=True)
     base = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
     ).strip()
     if base != BASE:
         raise ValueError("unexpected upstream revision")
+    source_tree = root if source_tree is None else source_tree.resolve(strict=True)
     files = subprocess.check_output(
         ["git", "-C", str(root), "ls-files", "-z"]
     ).split(b"\0")
@@ -36,7 +37,7 @@ def inventory(root):
         if not name:
             continue
         rel = name.decode("utf-8")
-        path = root / rel
+        path = source_tree / rel
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"unexpected tracked object: {rel}")
         raw = path.read_bytes()
@@ -59,8 +60,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("tree", type=Path)
     p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--source-tree", type=Path, help="reviewed exported and patched tree; tracked paths from pinned checkout")
     args = p.parse_args()
-    report = inventory(args.tree)
+    report = inventory(args.tree, args.source_tree)
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
         f.write("\n")
