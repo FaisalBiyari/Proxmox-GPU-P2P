@@ -77,7 +77,9 @@ def parse(profile):
 
 def render(profile):
     lo, size, gpus = parse(profile)
-    lines = ["/* Generated host-specific P2P profile; do not edit. */",
+    lines = ["/* SPDX-License-Identifier: LGPL-3.0-only",
+             " * Copyright (c) 2026 Faisal Biyari",
+             " * Generated host-specific P2P firmware profile; do not edit. */",
              "#ifndef P2P_PROFILE_H", "#define P2P_PROFILE_H",
              "#define P2P_PROFILE_ENABLED 1",
              f"#define P2P_HOLE_START {lo:#x}ULL", f"#define P2P_HOLE_SIZE {size:#x}ULL",
