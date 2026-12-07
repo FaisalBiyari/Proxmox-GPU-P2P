@@ -78,8 +78,8 @@ fit after their own alignment; the firmware verifies actual resources.
 | p2p-profile.h | Compiled header for the pinned patch |
 | qemu-args.txt | Complete generated raw QEMU args |
 | host-map.json | Physical BDF/order, PCI IDs, resources, topology, guest constraints and deployment paths |
-| guest-expected.json | Guest BDFs, expected identity/doorbell BARs and windows |
-| verify-identity.args | Decimal guest bus and BAR0 pairs for the existing guest verifier |
+| guest-expected.json | Version-2 guest manifest: VMID, PCI identities, subsystem IDs, aperture, BARs and bridge windows |
+| verify-identity.args | Manifest filename and independently reviewed SHA-256 for guest verification |
 | ownership.conf | Review-only ownership snapshot; never install as the live config |
 | SHA256SUMS | Hashes of the generated files |
 
@@ -134,10 +134,14 @@ if hardware/config changes; back up and move the old directory rather
 than deleting evidence or editing hashes to bypass refusal. The check
 is not a lifetime lock; no concurrent edits, migrations or hotplug.
 
+Existing pre-v2 deployment bundles must be regenerated and reviewed with the
+VM stopped; the guard deliberately refuses stale bundles. Retain previous
+working configuration and ROM for rollback. See [41-guest-identity.md](41-guest-identity.md).
+
 Before boot, review the entire safety ladder, start only after appropriate
 authorization and VFIO/ACS preflight, and validate all guest resources and
-numerical P2P correctness. The guest verifier will be extended separately;
-the current decimal bus/address pairs are retained for compatibility.
+numerical P2P correctness. The guest verifier checks the complete generated guest manifest;
+the version-2 manifest and its host-recorded digest are required; see [41-guest-identity.md](41-guest-identity.md).
 
 ## Offline regression tests
 
