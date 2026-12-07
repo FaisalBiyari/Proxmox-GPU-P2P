@@ -10,16 +10,12 @@ ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
 
 
-class Fake(unittest.TestCase):
+class Fake:
     def __init__(self, identity):
-        super().__init__()
         self.identity = identity
 
     def id(self):
         return self.identity
-
-    def runTest(self):
-        pass
 
 
 class GateTests(unittest.TestCase):
