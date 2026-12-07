@@ -62,7 +62,7 @@ def main(argv=None):
     if rank == 0:
         print("CONFIG " + json.dumps({"config": c, "ranks": metadata}, sort_keys=True), flush=True)
     group = dist.new_group(ranks=list(range(c["ranks"])), backend="nccl", timeout=timeout)
-    with torch.inference_mode():
+    with torch.no_grad():
         results = run_trials(torch, dist, group, device, lambda: torch.cuda.synchronize(device),
                              rank, c)
     stats = summary(results, c)

@@ -2,6 +2,7 @@
 """Shared RCCL numerical contract; importable without PyTorch for offline tests."""
 import argparse
 import math
+import json
 import os
 from pathlib import Path
 import re
@@ -157,11 +158,29 @@ def verify(torch, tensor, expected, trial, n):
     return {"wrong": wrong, "nonfinite": nonfinite, "first": first}
 
 
+CONTROL_BYTES = 65536
+
+
 def gather(dist, value, n):
-    # Default group is CPU Gloo, never the NCCL/RCCL group under test.
-    records = [None] * n
-    dist.all_gather_object(records, value)
-    return records
+    # Explicit bounded JSON over CPU Gloo tensors. Avoid pickle and the
+    # hidden NumPy dependency of PyTorch's all_gather_object implementation.
+    import torch
+    require(dist.get_backend() == "gloo" and dist.get_world_size() == n,
+            "control group must be CPU Gloo with the expected size")
+    payload = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    require(0 < len(payload) <= CONTROL_BYTES - 4, "control record exceeds bound")
+    with torch.no_grad():
+        send = torch.zeros(CONTROL_BYTES, dtype=torch.uint8, device="cpu")
+        encoded = len(payload).to_bytes(4, "little") + payload
+        send[:len(encoded)].copy_(torch.tensor(list(encoded), dtype=torch.uint8))
+        received = [torch.empty_like(send) for _ in range(n)]
+        dist.all_gather(received, send)
+        result = []
+        for buf in received:
+            length = int.from_bytes(bytes(buf[:4].tolist()), "little")
+            require(0 < length <= CONTROL_BYTES - 4, "invalid control record length")
+            result.append(json.loads(bytes(buf[4:4+length].tolist()).decode("utf-8")))
+        return result
 
 
 def check_metadata(records, c):

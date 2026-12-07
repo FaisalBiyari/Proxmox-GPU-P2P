@@ -36,6 +36,8 @@ def main():
     del local, work, expected
     dist.init_process_group("gloo",timeout=timedelta(seconds=30))
     group = dist.new_group(list(range(n)),backend="gloo",timeout=timedelta(seconds=30))
+    assert v.gather(dist, {"rank": rank, "text": "control"}, n) == [
+        {"rank": i, "text": "control"} for i in range(n)]
 
     def mutate(t, r, trial):
         if r == 1 and trial == 2:
@@ -48,18 +50,19 @@ def main():
 
     error = None
     try:
-        results = v.run_trials(torch,dist,group,"cpu",lambda:None,rank,c,mutate=mutate)
+        with torch.no_grad():
+            results = v.run_trials(torch,dist,group,"cpu",lambda:None,rank,c,mutate=mutate)
         v.summary(results,c)
     except v.Refuse as exc:
         error = str(exc)
     outcomes = v.gather(dist,error,n)
-    dist.destroy_process_group(group)
-    dist.barrier()
-    dist.destroy_process_group()
     if args.fault == "none":
         assert outcomes == [None]*n, outcomes
         if rank == 0:
             print(f"CPU GLOO SMOKE PASS ranks={n} verified_trials=3 (NOT RCCL)",flush=True)
+        dist.destroy_process_group(group)
+        dist.barrier()
+        dist.destroy_process_group()
         return 0
     # Every rank must detect rank 1's corruption via the independent control group.
     assert all(e and "full-tensor mismatch" in e and "'rank': 1" in e
@@ -67,6 +70,9 @@ def main():
     assert len(set(outcomes)) == 1
     if rank == 0:
         print(f"CPU GLOO EXPECTED REFUSAL fault={args.fault} all_ranks={n} {error}",flush=True)
+    dist.destroy_process_group(group)
+    dist.barrier()
+    dist.destroy_process_group()
     return 1
 
 
