@@ -1,15 +1,6 @@
 name: test-peer3
 on:
-  push:
-    paths:
-      - 'scripts/peer3*'
-      - 'tests/test_peer3.cpp'
-      - '.github/workflows/test-peer3.yml'
-  pull_request:
-    paths:
-      - 'scripts/peer3*'
-      - 'tests/test_peer3.cpp'
-      - '.github/workflows/test-peer3.yml'
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
