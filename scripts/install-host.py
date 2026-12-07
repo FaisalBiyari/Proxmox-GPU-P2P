@@ -64,15 +64,18 @@ def exists(path):
         return False
 
 
-def safe_dir(path, create=False, private=False):
+def safe_dir(path, create=False, private=False, sticky_lock=False):
     # Do not resolve away symlinks: every component must be a real,
     # root-owned directory with no group/other write permissions.
     require(path.is_absolute(), "absolute directory required")
     for p in reversed([path, *path.parents]):
         if create and not exists(p):
             p.mkdir(mode=0o700 if p == path and private else 0o755)
+            syncdir(p.parent)
         s = p.lstat()
-        require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022,
+        require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and
+                (not s.st_mode & 0o022 or (sticky_lock and p == Path("/run/lock")
+                                          and s.st_mode & stat.S_ISVTX)),
                 f"unsafe directory: {p}")
     if private:
         require(not path.stat().st_mode & 0o077, f"private directory required: {path}")
@@ -152,12 +155,14 @@ def load_module(name, path):
 
 @contextlib.contextmanager
 def locked(path):
-    safe_dir(path.parent)
+    # Debian/PVE commonly uses a root-owned sticky /run/lock (1777).
+    # Only that exact directory is exempted; the file still must be private.
+    safe_dir(path.parent, sticky_lock=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     try:
         s = os.fstat(fd)
         require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1
-                and not s.st_mode & 0o077, f"unsafe lock {path}")
+                and not s.st_mode & 0o7077, f"unsafe lock {path}")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
@@ -371,7 +376,11 @@ def source_files(guard):
         if relative.endswith(".sh"):
             subprocess.run(["/bin/bash", "-n", str(SOURCE / relative)], check=True, timeout=30)
         data[name] = raw
-    guard.validate_config(guard.read_config(data[CONF].decode()))
+    template = guard.read_config(data[CONF].decode())
+    owners, _, _ = guard.validate_config(template)
+    require(not owners and all(template.get(k) == "NO" for k in
+            ("P2P_ENABLED", "ACS_TRUSTED_SINGLE_OWNER", "BAR_RESCAN_ENABLED")),
+            "installer template must be inert")
     if exists(Path(CONF)):
         safe_dir(Path(CONF).parent)
         raw, _ = read(Path(CONF))
