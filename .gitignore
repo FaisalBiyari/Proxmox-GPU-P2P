@@ -15,3 +15,10 @@ __pycache__/
 
 # Generated deployment artifacts (never commit live host bundles)
 /deployment-bundles/
+
+# Local serving credentials and diagnostics (keep outside checkout)
+*.key
+*.api-key
+.env
+.env.*
+*.log
