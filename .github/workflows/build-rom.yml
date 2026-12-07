@@ -2,24 +2,7 @@ name: build-rom
 # Compile both the inert default and a synthetic enabled profile.
 # Neither CI ROM is a deployable hardware-qualified image.
 on:
-  push:
-    paths:
-      - 'patches/**'
-      - 'scripts/compile-rom-profile.py'
-      - 'scripts/package-rom-source.sh'
-      - 'scripts/build-ci-rom.sh'
-      - 'scripts/verify-rom-evidence.py'
-      - 'tests/test_rom_evidence.py'
-      - 'scripts/audit-firmware-notices.py'
-      - 'tests/test_licensing.py'
-      - 'LICENSE'
-      - 'LICENSES/**'
-      - 'LICENSING.md'
-      - 'THIRD_PARTY_NOTICES.md'
-      - 'scripts/gen-vm-args.py'
-      - 'tests/test_rom_profile.py'
-      - 'tests/fixtures/synthetic-rom-profile.json'
-      - '.github/workflows/build-rom.yml'
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
@@ -111,14 +94,14 @@ jobs:
       # distribute binaries only to the private repository's reviewers.
       # Never expose partial/failed binary packages.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: ${{ success() && github.event.repository.private == true }}
+        if: ${{ success() && github.event.repository.private == true && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         with:
           name: seabios-p2p-ci-test-only
           path: artifacts/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: ${{ failure() && github.event.repository.private == true }}
+        if: ${{ failure() && github.event.repository.private == true && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         with:
           name: seabios-p2p-failed-diagnostics
           path: artifacts/*.log
