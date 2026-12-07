@@ -91,6 +91,15 @@ unchanged or copy its addresses onto another host.
    check and supervised operation. Review serving transport independently;
    remote access requires a separately reviewed authenticated gateway.
 
+## Automated qualification
+
+The [qualification workflow](.github/workflows/qualification.yml) runs on
+all pushes and pull requests. It requires every test job to pass, including
+both privilege partitions with zero skips, native HIP compilation, CPU Gloo
+fault tests and firmware rebuild/provenance checks. See
+[docs/48-ci.md](docs/48-ci.md) for the exact check and its limitations.
+A successful workflow is not physical hardware or publication clearance.
+
 ## Hardware matrix
 
 | Platform | Status |
