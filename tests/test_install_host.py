@@ -25,6 +25,7 @@ B = {**A, "/usr/local/sbin/tool": b"second tool\n",
      "/etc/systemd/system/unit.service": b"second unit\n"}
 
 
+@unittest.skipUnless(os.geteuid() == 0, "root-owned isolated file fixtures require root; dedicated CI runs them")
 class Transactions(unittest.TestCase):
     def setUp(self):
         # /tmp is intentionally forbidden by the production safe_dir rules.
