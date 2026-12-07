@@ -54,7 +54,7 @@ if [[ "$variant" = synthetic ]]; then
         --output "$temp/seabios/src/fw/p2p-profile.h"
 fi
 for path in src/fw/pciinit.c src/fw/p2p-identity.h src/fw/p2p-profile.h; do
-    cmp "$up/$path" "$temp/seabios/$path"
+    cmp "$built/$path" "$temp/seabios/$path"
 done
 cp "$built/.config" "$temp/seabios/.config"
 mkdir "$temp/build-evidence"
