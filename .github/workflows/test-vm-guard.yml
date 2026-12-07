@@ -1,23 +1,12 @@
 name: test-vm-guard
+# Focused diagnostic only; qualification.yml runs the complete suite.
 on:
-  push:
-    paths:
-      - 'hooks/**'
-      - 'tests/test_vm_guard.py'
-      - 'etc/gpu-p2p.conf'
-      - '.github/workflows/test-vm-guard.yml'
-  pull_request:
-    paths:
-      - 'hooks/**'
-      - 'tests/test_vm_guard.py'
-      - 'etc/gpu-p2p.conf'
-      - '.github/workflows/test-vm-guard.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   guard:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
