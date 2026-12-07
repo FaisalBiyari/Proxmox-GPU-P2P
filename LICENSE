@@ -20,6 +20,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-NOTE: patches/seabios/ is a derivative of SeaBIOS and is licensed under the
-GNU LGPL version 3 (see LICENSES/LGPL-3.0-only.txt). Files under patches/ carry
-SPDX headers; everything else in this repository is MIT.
+Scope: This MIT license covers the original project tooling and documentation,
+not third-party material or SeaBIOS-derived firmware. See LICENSING.md and
+THIRD_PARTY_NOTICES.md for the component-specific license boundaries. The
+firmware patch and generated firmware code are governed by their own notices.
