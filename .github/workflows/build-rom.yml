@@ -7,6 +7,9 @@ on:
       - 'patches/**'
       - 'scripts/compile-rom-profile.py'
       - 'scripts/package-rom-source.sh'
+      - 'scripts/build-ci-rom.sh'
+      - 'scripts/verify-rom-evidence.py'
+      - 'tests/test_rom_evidence.py'
       - 'scripts/audit-firmware-notices.py'
       - 'tests/test_licensing.py'
       - 'LICENSE'
@@ -22,8 +25,8 @@ permissions:
   contents: read
 jobs:
   rom:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -41,25 +44,30 @@ jobs:
         run: python3 -m unittest discover -s p2p/tests -p test_rom_profile.py -v
       - name: Verify project license and publication boundaries
         run: python3 -m unittest discover -s p2p/tests -p test_licensing.py -v
-      - name: Apply exact patch
+      - name: Record build environment
         run: |
-          cd seabios
-          test "$(git rev-parse HEAD)" = b52ca86e094d19b58e2304417787e96b940e39c6
-          git apply --check ../p2p/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
-          git apply ../p2p/patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch
-          git diff --check
-      - name: Build inert default
+          mkdir -p artifacts builds
+          test "$(git -C p2p rev-parse HEAD)" = "$GITHUB_SHA"
+          {
+            printf 'runner_os=%s\nrunner_arch=%s\nimage_os=%s\nimage_version=%s\n' "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            cat /etc/os-release
+            dpkg-query -W -f='${Package}\t${Version}\n' | LC_ALL=C sort
+            gcc --version
+            ld --version
+            qemu-system-x86_64 --version
+            python3 --version
+            make --version
+          } > artifacts/toolchain.txt
+      - name: Build inert default twice from clean exports
         run: |
-          mkdir -p artifacts
-          cd seabios
-          cp ../p2p/patches/seabios/seabios-p2p.config .config
-          make PYTHON=python3 -j1 olddefconfig
-          make PYTHON=python3 -j1 out/autoconf.h
-          make PYTHON=python3 -j1
-          test -s out/bios.bin
-          cp out/bios.bin ../artifacts/seabios-p2p-disabled.bin
-      - name: Package exact disabled source before changing profile
-        run: bash p2p/scripts/package-rom-source.sh seabios p2p disabled artifacts
+          for attempt in first second; do
+            bash p2p/scripts/build-ci-rom.sh seabios p2p disabled "builds/disabled-$attempt"
+          done
+          cmp builds/disabled-first/.config builds/disabled-second/.config
+          cp builds/disabled-first/out/bios.bin artifacts/seabios-p2p-disabled.bin
+          python3 p2p/scripts/verify-rom-evidence.py rebuild-receipt disabled builds/disabled-first/out/bios.bin builds/disabled-second/out/bios.bin artifacts/rebuild-disabled.json
+      - name: Package exact disabled source
+        run: bash p2p/scripts/package-rom-source.sh seabios p2p disabled artifacts builds/disabled-first
       - name: Smoke boot inert default
         run: |
           set +e
@@ -69,18 +77,17 @@ jobs:
           test "$rc" = 0 || test "$rc" = 124
           grep -F 'PCI: P2P DISABLED' artifacts/disabled.log
           if grep -F 'PCI: P2P REFUSE' artifacts/disabled.log; then exit 1; fi
-      - name: Build synthetic enabled profile
+      - name: Build synthetic enabled profile twice from clean exports
         run: |
-          python3 p2p/scripts/compile-rom-profile.py p2p/tests/fixtures/synthetic-rom-profile.json --output seabios/src/fw/p2p-profile.h
-          cd seabios
-          make PYTHON=python3 -j1 clean
-          make PYTHON=python3 -j1 olddefconfig
-          make PYTHON=python3 -j1 out/autoconf.h
-          make PYTHON=python3 -j1
-          test -s out/bios.bin
-          cp out/bios.bin ../artifacts/seabios-p2p-synthetic-test-only.bin
+          for attempt in first second; do
+            bash p2p/scripts/build-ci-rom.sh seabios p2p synthetic "builds/synthetic-$attempt"
+          done
+          cmp builds/synthetic-first/.config builds/synthetic-second/.config
+          cmp builds/disabled-first/.config builds/synthetic-first/.config
+          cp builds/synthetic-first/out/bios.bin artifacts/seabios-p2p-synthetic-test-only.bin
+          python3 p2p/scripts/verify-rom-evidence.py rebuild-receipt synthetic builds/synthetic-first/out/bios.bin builds/synthetic-second/out/bios.bin artifacts/rebuild-synthetic.json
       - name: Package exact synthetic source
-        run: bash p2p/scripts/package-rom-source.sh seabios p2p synthetic artifacts
+        run: bash p2p/scripts/package-rom-source.sh seabios p2p synthetic artifacts builds/synthetic-first
       - name: Smoke test fail-closed on missing topology
         run: |
           set +e
@@ -95,20 +102,20 @@ jobs:
           cd artifacts
           test -s seabios-p2p-disabled-source.tar.gz
           test -s seabios-p2p-synthetic-source.tar.gz
-          sha256sum *.bin *.tar.gz > SHA256SUMS
-          sha256sum -c SHA256SUMS
           printf '%s\n' 'CI test images only; NOT qualified for deployment. No hardware was tested.' > README.txt
+          python3 ../p2p/scripts/verify-rom-evidence.py create . --project-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          sha256sum -c SHA256SUMS
       # Until the historical-release and full notice review is complete,
       # distribute binaries only to the private repository's reviewers.
       # Never expose partial/failed binary packages.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ success() && github.event.repository.private == true }}
         with:
           name: seabios-p2p-ci-test-only
           path: artifacts/
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ failure() && github.event.repository.private == true }}
         with:
           name: seabios-p2p-failed-diagnostics
