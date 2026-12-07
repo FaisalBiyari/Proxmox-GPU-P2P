@@ -40,7 +40,24 @@ range alignment, overflow, containment and overlap before emitting a
 separate header. Serial configuration and compilation address the observed
 missing output-directory failure. Save the exact profile, source, patch,
 config, toolchain versions and hash. A successful build is not proof of
-reproducibility.
+reproducibility. A changed generated-header notice changes the deployment
+bundle digest; regenerate/review with the current generator and rebuild or
+verify the reviewed ROM evidence before sealing. Never bypass bundle checks.
+
+## Source distribution
+
+The firmware patch is LGPL-3.0-only; original tools are MIT. Keep the
+upstream COPYING, COPYING.LESSER and individual file notices intact.
+See [LICENSING.md](../LICENSING.md) and
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) for the distribution
+requirements. A binary requires the corresponding source of that exact
+build. Keep the complete modified source, normalized .config, exact
+profile/header, generator, build instructions and relevant build metadata.
+The CI packaging script is limited to the disabled and synthetic test
+variants; it is not a host-specific release packager. CI source archives
+are built and validated separately for both variants, and uploaded with
+binaries only to the private repository for review. Do not publish a
+host-specific ROM/profile or historical release asset without review.
 
 ## Qualification
 
