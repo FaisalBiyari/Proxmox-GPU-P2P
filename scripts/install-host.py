@@ -236,6 +236,7 @@ class Store:
                 require(mode == 0o600 and sha(raw) == expected["sha256"],
                         "snapshot integrity mismatch")
         require(names == set(self.files), "incomplete file inventory")
+        require(all(e["after"] is not None for e in m["entries"]), "missing install snapshot")
         return directory, m
 
     def stage(self, sources):
@@ -246,6 +247,7 @@ class Store:
             # Config is administrator-managed, not covered by upgrade drift.
             for e in prior["entries"]:
                 if e["path"] != CONF:
+                    safe_dir(self.dest(e["path"]).parent)
                     require(identity(self.dest(e["path"])) == e["after"],
                             f"installed file drift: {e['path']}")
         token = uuid.uuid4().hex
@@ -286,17 +288,21 @@ class Store:
             # Rollback never deletes or overwrites administrator configuration.
             if action == "rollback" and e["path"] == CONF:
                 continue
+            safe_dir(self.dest(e["path"]).parent)
             require(identity(self.dest(e["path"])) == e[phase], f"file drift: {e['path']}")
         write(self.pending, encode({"id": token, "action": action}), 0o600)
 
     def finish(self, token, phase, reload_units):
         directory, m = self.tx(token)
         marker = load_json(self.pending)
-        require(marker.get("id") == token and marker.get("action") in ("install", "rollback"),
+        require(set(marker) == {"id", "action"} and marker.get("id") == token and marker.get("action") in ("install", "rollback"),
                 "invalid pending transaction")
-        require(phase in ("before", "after"), "invalid recovery direction")
+        require(phase in ("before", "after") and (phase == "before" or marker["action"] == "install"),
+                "invalid recovery direction")
+        require(self.token() in (token, m["previous"]), "transaction head changed")
         # Preflight all files before changing any of them.
         for e in m["entries"]:
+            safe_dir(self.dest(e["path"]).parent)
             if e["path"] == CONF and phase == "before":
                 continue
             require(identity(self.dest(e["path"])) in (e["before"], e["after"]),
@@ -323,6 +329,17 @@ class Store:
             write(self.current, encode({"id": new}), 0o600)
         remove(self.pending)
         return new
+
+
+def no_attached_hooks(guard, runner=command):
+    for path in guard.VM_CONFIGS.glob("*.conf"):
+        vmid = path.stem
+        if guard.VMID.fullmatch(vmid):
+            for tail in ([], ["--current", "1"]):
+                text = runner([guard.QM, "config", vmid, *tail])
+                require(not any("vm-guard.sh" in line for line in text.splitlines()
+                                if line.startswith("hookscript:")),
+                        f"VM {vmid}: detach project hook explicitly before rollback/recovery")
 
 
 def maintenance(guard, recovery, acs):
@@ -387,24 +404,13 @@ def main():
         else:
             token = store.token()
             require(token is not None, "no installed transaction to roll back")
-            # Do not remove or revert hooks/tools while any VM references them.
-            for path in guard.VM_CONFIGS.glob("*.conf"):
-                vmid = path.stem
-                if guard.VMID.fullmatch(vmid):
-                    for tail in ([], ["--current", "1"]):
-                        text = command([guard.QM, "config", vmid, *tail])
-                        require(not re.search(r"(?m)^hookscript:.*(?:^|[/ :])vm-guard\.sh(?:\s|$)", text),
-                                f"VM {vmid}: detach project hook explicitly before rollback")
+            no_attached_hooks(guard)
             store.begin(token, "rollback")
             phase = "before"
         # Recovering an interrupted install may also remove or restore hooks;
         # refuse while they remain attached. Do not change VM config here.
         if args.action == "recover":
-            for path in guard.VM_CONFIGS.glob("*.conf"):
-                if guard.VMID.fullmatch(path.stem):
-                    for tail in ([], ["--current", "1"]):
-                        require("vm-guard.sh" not in command([guard.QM, "config", path.stem, *tail]),
-                                f"VM {path.stem}: detach project hook explicitly before recovery")
+            no_attached_hooks(guard)
         new = store.finish(token, phase, lambda: command(["systemctl", "daemon-reload"]))
         print(f"Host file transaction complete: {token}; installed head={new}")
         print("Configuration retained; no hooks attached, services enabled or PCI changes performed.")
