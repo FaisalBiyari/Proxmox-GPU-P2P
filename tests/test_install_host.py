@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: MIT
+"""Offline installer transaction tests. No actual host or systemd changes."""
+import importlib.util
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("installer", ROOT / "scripts/install-host.py")
+i = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(i)
+guard = i.load_module("guard", ROOT / "hooks/vm-guard.py")
+
+# Use a synthetic destination prefix. Exercise the actual file operations as
+# root in an isolated fixture; never use production absolute destinations.
+FILES = {"/usr/local/sbin/tool": ("tool", 0o755),
+         "/etc/systemd/system/unit.service": ("unit", 0o644),
+         i.CONF: ("config", 0o600)}
+A = {"/usr/local/sbin/tool": b"first tool\n",
+     "/etc/systemd/system/unit.service": b"first unit\n", i.CONF: b'inert\n'}
+B = {**A, "/usr/local/sbin/tool": b"second tool\n",
+     "/etc/systemd/system/unit.service": b"second unit\n"}
+
+
+class Transactions(unittest.TestCase):
+    def setUp(self):
+        # /tmp is intentionally forbidden by the production safe_dir rules.
+        # Stub only the ancestor checks for fixture paths, retain all real
+        # regular-file, ownership, mode, hash, atomic-write and lock checks.
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "root"
+        self.state = self.base / "state"
+        self.root.mkdir()
+        self.state.mkdir(mode=0o700)
+        self.store = i.Store(self.root, self.state, FILES)
+        self.reloads = 0
+
+        def fixture_dir(path, create=False, private=False, sticky_lock=False):
+            self.assertTrue(path == self.base or self.base in path.parents)
+            if create:
+                path.mkdir(parents=True, exist_ok=True, mode=0o700 if private else 0o755)
+            s = path.lstat()
+            i.require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0
+                      and not s.st_mode & 0o022, "unsafe fixture directory")
+            if private:
+                i.require(not s.st_mode & 0o077, "unsafe private fixture directory")
+
+        p = patch.object(i, "safe_dir", side_effect=fixture_dir)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def reload(self):
+        self.reloads += 1
+
+    def install(self, sources=A, adopt=False):
+        token = self.store.stage(sources, adopt=adopt)
+        self.store.begin(token, "install")
+        self.store.finish(token, "after", self.reload)
+        return token
+
+    def path(self, name):
+        return self.store.dest(name)
+
+    def read(self, name):
+        return self.path(name).read_bytes()
+
+    def put(self, name, raw, mode=0o600):
+        p = self.path(name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        i.write(p, raw, mode)
+
+    def test_new_install_and_modes(self):
+        token = self.install()
+        self.assertEqual(self.store.token(), token)
+        self.assertFalse(self.store.pending.exists())
+        for path, (_, mode) in FILES.items():
+            self.assertEqual(self.read(path), A[path])
+            self.assertEqual(stat.S_IMODE(self.path(path).stat().st_mode), mode)
+        self.assertEqual(self.reloads, 1)
+
+    def test_preserve_config_on_install_upgrade_and_rollback(self):
+        self.put(i.CONF, b"reviewed live config", 0o644)
+        one = self.install()
+        self.put(i.CONF, b"edited by administrator", 0o600)
+        two = self.install(B)
+        self.store.begin(two, "rollback")
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertEqual(self.read(i.CONF), b"edited by administrator")
+        self.assertEqual(self.read("/usr/local/sbin/tool"), A["/usr/local/sbin/tool"])
+        self.store.begin(one, "rollback")
+        self.store.finish(one, "before", self.reload)
+        self.assertIsNone(self.store.token())
+        self.assertEqual(self.read(i.CONF), b"edited by administrator")
+        self.assertFalse(self.path("/usr/local/sbin/tool").exists())
+
+    def test_adopt_legacy_and_restore_exact_mode(self):
+        self.put("/usr/local/sbin/tool", b"old legacy", 0o700)
+        with self.assertRaisesRegex(i.Refuse, "adopt-existing"):
+            self.install()
+        token = self.install(adopt=True)
+        self.store.begin(token, "rollback")
+        self.store.finish(token, "before", self.reload)
+        self.assertEqual(self.read("/usr/local/sbin/tool"), b"old legacy")
+        self.assertEqual(stat.S_IMODE(self.path("/usr/local/sbin/tool").stat().st_mode), 0o700)
+
+    def test_interrupted_install_can_recover(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        # Simulate a process killed after replacing only one file.
+        self.put("/usr/local/sbin/tool", B["/usr/local/sbin/tool"], 0o755)
+        with self.assertRaisesRegex(i.Refuse, "pending"):
+            self.store.stage(A)
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertFalse(self.store.pending.exists())
+        self.assertEqual(self.read("/usr/local/sbin/tool"), A["/usr/local/sbin/tool"])
+
+    def test_interrupted_first_install_keeps_new_config(self):
+        token = self.store.stage(A)
+        self.store.begin(token, "install")
+        self.put(i.CONF, b"administrator retained config")
+        self.put("/usr/local/sbin/tool", A["/usr/local/sbin/tool"], 0o755)
+        self.store.finish(token, "before", self.reload)
+        self.assertFalse(self.path("/usr/local/sbin/tool").exists())
+        self.assertEqual(self.read(i.CONF), b"administrator retained config")
+        self.assertIsNone(self.store.token())
+
+    def test_reload_failure_keeps_pending(self):
+        token = self.store.stage(A)
+        self.store.begin(token, "install")
+
+        def fail():
+            raise RuntimeError("daemon-reload failed")
+
+        with self.assertRaisesRegex(RuntimeError, "daemon-reload"):
+            self.store.finish(token, "after", fail)
+        self.assertTrue(self.store.pending.exists())
+        self.assertIsNone(self.store.token())
+        self.store.finish(token, "before", self.reload)
+        self.assertFalse(self.store.pending.exists())
+
+    def test_interrupted_rollback_can_resume(self):
+        one = self.install()
+        two = self.install(B)
+        self.store.begin(two, "rollback")
+        self.put("/usr/local/sbin/tool", A["/usr/local/sbin/tool"], 0o755)
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertFalse(self.store.pending.exists())
+
+    def test_drift_refused_before_upgrade_or_rollback(self):
+        token = self.install()
+        self.put("/usr/local/sbin/tool", b"unreviewed", 0o755)
+        with self.assertRaisesRegex(i.Refuse, "drift"):
+            self.store.stage(B)
+        with self.assertRaisesRegex(i.Refuse, "drift"):
+            self.store.begin(token, "rollback")
+        self.assertEqual(self.read("/usr/local/sbin/tool"), b"unreviewed")
+        self.assertFalse(self.store.pending.exists())
+
+    def test_drift_during_pending_refused_without_more_writes(self):
+        token = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        self.put("/etc/systemd/system/unit.service", b"unreviewed", 0o644)
+        with self.assertRaisesRegex(i.Refuse, "drift"):
+            self.store.finish(two, "after", self.reload)
+        self.assertEqual(self.read("/usr/local/sbin/tool"), A["/usr/local/sbin/tool"])
+        self.assertTrue(self.store.pending.exists())
+        self.assertEqual(self.store.token(), token)
+
+    def test_corrupted_snapshot_refused(self):
+        token = self.install()
+        directory = self.state / token
+        (directory / "0.after").write_bytes(b"changed")
+        with self.assertRaisesRegex(i.Refuse, "integrity"):
+            self.store.begin(token, "rollback")
+
+    def test_symlink_hardlink_fifo_and_writable_files_refused(self):
+        p = self.path("/usr/local/sbin/tool")
+        p.parent.mkdir(parents=True)
+        other = self.root / "other"
+        other.write_bytes(b"existing")
+        p.symlink_to(other)
+        with self.assertRaises(OSError):
+            self.store.stage(A, adopt=True)
+        p.unlink()
+        os.link(other, p)
+        with self.assertRaises(i.Refuse):
+            self.store.stage(A, adopt=True)
+        p.unlink()
+        os.mkfifo(p)
+        with self.assertRaises(i.Refuse):
+            self.store.stage(A, adopt=True)
+        p.unlink()
+        p.write_bytes(b"existing")
+        p.chmod(0o666)
+        with self.assertRaises(i.Refuse):
+            self.store.stage(A, adopt=True)
+
+    def test_interlock_survives_marker_contents(self):
+        guard.require_no_install_transaction(self.store.pending)
+        self.store.pending.write_text("incomplete")
+        with self.assertRaisesRegex(guard.Refuse, "installation transaction"):
+            guard.require_no_install_transaction(self.store.pending)
+
+    def test_lock_excludes_competing_transaction(self):
+        path = self.state / "lock"
+        with i.locked(path):
+            with self.assertRaises(BlockingIOError):
+                with i.locked(path):
+                    self.fail("acquired competing lock")
+
+
+class Maintenance(unittest.TestCase):
+    def runner(self, **overrides):
+        fields = {"LoadState": "loaded", "ActiveState": "inactive",
+                  "UnitFileState": "disabled", "Job": "0", "DropInPaths": ""}
+        fields.update(overrides)
+
+        def run(argv):
+            if argv[:2] == ["systemctl", "show"]:
+                return "\n".join(f"{k}={v}" for k, v in fields.items())
+            if argv[:2] == ["systemctl", "is-active"]:
+                return "active\n"
+            if argv[0] == "findmnt":
+                return "fuse\n"
+            self.fail(argv)
+        return run
+
+    def test_disabled_inactive_services(self):
+        i.check_services(self.runner())
+
+    def test_active_enabled_queued_or_overridden_units_refused(self):
+        for overrides in ({"ActiveState": "active"}, {"UnitFileState": "enabled"},
+                          {"Job": "123"}, {"DropInPaths": "/etc/custom.conf"},
+                          {"FragmentPath": "/run/systemd/system/custom.service"},
+                          {"LoadState": "masked"}):
+            with self.subTest(overrides=overrides), self.assertRaises(i.Refuse):
+                i.check_services(self.runner(**overrides))
+
+    def test_no_pmxcfs_refused(self):
+        run = self.runner()
+        with self.assertRaisesRegex(i.Refuse, "pmxcfs"):
+            i.check_services(lambda argv: "ext4\n" if argv[0] == "findmnt" else run(argv))
+
+    def test_runtime_markers_refused(self):
+        class Guard:
+            def boot_id(self):
+                return "test-boot"
+
+        class ACS:
+            class Journal:
+                def __init__(self, runtime, boot):
+                    self.records = {"bridge": {}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            i.check_runtime(Guard(), ACS, p)
+            (p / "rescan-recovery.json").touch()
+            with self.assertRaisesRegex(i.Refuse, "PCI recovery"):
+                i.check_runtime(Guard(), ACS, p)
+            (p / "rescan-recovery.json").unlink()
+            (p / "acs-state.json").touch()
+            with self.assertRaisesRegex(i.Refuse, "restore ACS"):
+                i.check_runtime(Guard(), ACS, p)
+
+    def test_hook_and_identity_args_refused_for_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "1003.conf").touch()
+            with patch.object(guard, "VM_CONFIGS", p):
+                i.no_attached_hooks(guard, lambda argv: "memory: 4096\n")
+                for text in ("hookscript: local:snippets/vm-guard.sh\n",
+                             "args: -device x3130-upstream,id=usw0\n"):
+                    with self.assertRaises(i.Refuse):
+                        i.no_attached_hooks(guard, lambda argv: text)
+
+
+if __name__ == "__main__":
+    unittest.main()
