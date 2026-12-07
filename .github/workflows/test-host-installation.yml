@@ -1,23 +1,6 @@
 name: test-host-installation
+# Focused diagnostic only; qualification.yml runs the complete suite.
 on:
-  push:
-    paths:
-      - 'scripts/install-host.py'
-      - 'hooks/**'
-      - 'scripts/gpu-p2p-*'
-      - 'systemd/**'
-      - 'etc/gpu-p2p.conf'
-      - 'tests/test_install_host.py'
-      - '.github/workflows/test-host-installation.yml'
-  pull_request:
-    paths:
-      - 'scripts/install-host.py'
-      - 'hooks/**'
-      - 'scripts/gpu-p2p-*'
-      - 'systemd/**'
-      - 'etc/gpu-p2p.conf'
-      - 'tests/test_install_host.py'
-      - '.github/workflows/test-host-installation.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -36,21 +19,8 @@ jobs:
           python3 scripts/install-host.py --help
       - name: Exercise isolated root-owned transaction fixtures
         run: sudo /usr/bin/python3 -m unittest discover -s tests -p test_install_host.py -v
-      - name: Existing regression suite (unprivileged, excluding root fixture)
-        run: |
-          python3 - <<'PY'
-          import unittest
-          suite = unittest.defaultTestLoader.discover("tests")
-          def flat(s):
-              for t in s:
-                  if isinstance(t, unittest.TestSuite):
-                      yield from flat(t)
-                  else:
-                      yield t
-          remaining = unittest.TestSuite(t for t in flat(suite) if not t.id().startswith("test_install_host."))
-          if not unittest.TextTestRunner(verbosity=2).run(remaining).wasSuccessful():
-              raise SystemExit(1)
-          PY
+      - name: Unprivileged installation preflight tests
+        run: python3 -m unittest discover -s tests -p test_install_host.py -v
       - name: Verify systemd unit syntax with stub PVE dependencies
         run: |
           sudo install -m 0755 /usr/bin/true /usr/local/sbin/gpu-p2p-acs-clear.sh
