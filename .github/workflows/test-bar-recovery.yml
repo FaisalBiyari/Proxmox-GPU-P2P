@@ -1,33 +1,12 @@
 name: test-bar-recovery
+# Focused diagnostic only; qualification.yml runs the complete suite.
 on:
-  push:
-    paths:
-      - 'scripts/gpu-p2p-bars-rescan.*'
-      - 'scripts/gpu-p2p-acs.py'
-      - 'scripts/gen-vm-args.py'
-      - 'scripts/compile-rom-profile.py'
-      - 'hooks/**'
-      - 'tests/**'
-      - 'etc/gpu-p2p.conf'
-      - 'systemd/**'
-      - '.github/workflows/test-bar-recovery.yml'
-  pull_request:
-    paths:
-      - 'scripts/gpu-p2p-bars-rescan.*'
-      - 'scripts/gpu-p2p-acs.py'
-      - 'scripts/gen-vm-args.py'
-      - 'scripts/compile-rom-profile.py'
-      - 'hooks/**'
-      - 'tests/**'
-      - 'etc/gpu-p2p.conf'
-      - 'systemd/**'
-      - '.github/workflows/test-bar-recovery.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   recovery:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -37,5 +16,5 @@ jobs:
         run: |
           bash -n scripts/gpu-p2p-bars-rescan.sh
           python3 -m py_compile scripts/gpu-p2p-bars-rescan.py scripts/gpu-p2p-acs.py hooks/vm-guard.py scripts/gen-vm-args.py scripts/compile-rom-profile.py tests/test_bar_recovery.py tests/test_gen_vm_args.py
-      - name: All host safety regression tests
-        run: python3 -m unittest discover -s tests -v
+      - name: Focused BAR recovery regression tests
+        run: python3 -m unittest discover -s tests -p test_bar_recovery.py -v
