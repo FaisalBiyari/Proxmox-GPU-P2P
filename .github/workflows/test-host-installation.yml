@@ -1,0 +1,64 @@
+name: test-host-installation
+on:
+  push:
+    paths:
+      - 'scripts/install-host.py'
+      - 'hooks/**'
+      - 'scripts/gpu-p2p-*'
+      - 'systemd/**'
+      - 'etc/gpu-p2p.conf'
+      - 'tests/test_install_host.py'
+      - '.github/workflows/test-host-installation.yml'
+  pull_request:
+    paths:
+      - 'scripts/install-host.py'
+      - 'hooks/**'
+      - 'scripts/gpu-p2p-*'
+      - 'systemd/**'
+      - 'etc/gpu-p2p.conf'
+      - 'tests/test_install_host.py'
+      - '.github/workflows/test-host-installation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  installation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify Python and shell syntax
+        run: |
+          python3 -m py_compile scripts/install-host.py hooks/vm-guard.py
+          for f in hooks/*.sh scripts/*.sh; do bash -n "$f"; done
+          python3 scripts/install-host.py --help
+      - name: Exercise isolated root-owned transaction fixtures
+        run: sudo /usr/bin/python3 -m unittest discover -s tests -p test_install_host.py -v
+      - name: Existing regression suite (unprivileged, excluding root fixture)
+        run: |
+          python3 - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("tests")
+          def flat(s):
+              for t in s:
+                  if isinstance(t, unittest.TestSuite):
+                      yield from flat(t)
+                  else:
+                      yield t
+          remaining = unittest.TestSuite(t for t in flat(suite) if not t.id().startswith("test_install_host."))
+          if not unittest.TextTestRunner(verbosity=2).run(remaining).wasSuccessful():
+              raise SystemExit(1)
+          PY
+      - name: Verify systemd unit syntax with stub PVE dependencies
+        run: |
+          sudo install -m 0755 /usr/bin/true /usr/local/sbin/gpu-p2p-acs-clear.sh
+          sudo install -m 0755 /usr/bin/true /usr/local/sbin/gpu-p2p-bars-rescan.sh
+          mkdir -p /tmp/p2p-units
+          cp systemd/*.service /tmp/p2p-units/
+          for u in pve-cluster pve-guests; do
+            printf '[Unit]\nDescription=CI stub\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' > "/tmp/p2p-units/$u.service"
+          done
+          SYSTEMD_UNIT_PATH=/tmp/p2p-units: systemd-analyze verify /tmp/p2p-units/gpu-p2p-acs-clear.service /tmp/p2p-units/gpu-p2p-bars-rescan.service
+          echo 'Unit syntax verified; no unit started and no physical hardware accessed.'
