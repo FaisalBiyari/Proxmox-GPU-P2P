@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -271,6 +272,25 @@ class InventoryTests(unittest.TestCase):
         extra.extend(["-device","pci-bridge,id=other,chassis_nr=41"])
         with self.assertRaisesRegex(g.Refuse,"chassis collision"):
             g.verify_vm("1003",argv,guard,self.meta,runner=runner,effective=True)
+
+    def test_effective_command_query_failure(self):
+        argv=shlex.split(self.files()["qemu-args.txt"])
+        config="bios: seabios\nmachine: q35\nmemory: 4096\nargs: "+shlex.join(argv)+"\n"
+        def runner(cmd):
+            if cmd[1]=="config":
+                return config
+            raise guard.Refuse("qm showcmd failed")
+        with self.assertRaisesRegex(guard.Refuse,"qm showcmd failed"):
+            g.verify_vm("1003",argv,guard,self.meta,runner=runner,effective=True)
+
+    def test_legacy_chassis_wrapper_rejects_invalid_arguments(self):
+        for args in ([], ["0"], ["1003", "extra"], ["../1003"], ["1003;id"]):
+            with self.subTest(args=args):
+                r=subprocess.run(["/bin/bash",str(ROOT/"scripts/chassis-check.sh"),*args],
+                                 capture_output=True,text=True,timeout=5)
+                self.assertEqual(r.returncode,2)
+                self.assertIn("Usage:",r.stderr)
+                self.assertNotIn("free chassis",r.stdout)
 
     def test_vm_config_mismatch(self):
         argv=shlex.split(self.files()["qemu-args.txt"])
