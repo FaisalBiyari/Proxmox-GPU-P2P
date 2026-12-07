@@ -21,13 +21,9 @@ that every possible host or kernel consumer is idle.
 
 ## Install and review
 
-Install the guard and ACS Python companions per [35-vm-guard.md](35-vm-guard.md)
-and [36-acs-policy.md](36-acs-policy.md). Then as root:
-
-```sh
-install -o root -g root -m 0755 scripts/gpu-p2p-bars-rescan.py /usr/local/sbin/gpu-p2p-bars-rescan.py
-install -o root -g root -m 0755 scripts/gpu-p2p-bars-rescan.sh /usr/local/sbin/gpu-p2p-bars-rescan.sh
-```
+Install the complete host companion set using [33-installation.md](33-installation.md).
+Keep both optional services disabled during preparation. Installation does
+not authorize PCI changes or configure recovery manifests.
 
 The old BAR0_ROOTPORT setting alone no longer authorizes any operation.
 Recovery is disabled by default. Discover the actual target root/switch
@@ -124,8 +120,8 @@ and check never issue PCI writes or establish readiness.
 
 ## Boot integration
 
-Install/enable the optional systemd unit ONLY after a maintenance-window
-test and explicit opt-in. It runs after local-fs, udev trigger and the
+Enable the installed optional systemd unit ONLY after a maintenance-window
+test and explicit opt-in, following [33-installation.md](33-installation.md). It runs after local-fs, udev trigger and the
 PVE configuration filesystem, before ACS and pve-guests. The ACS service
 and hook independently enforce recovery readiness when enabled; they do
 not automatically start the recovery unit. This avoids an implicit
