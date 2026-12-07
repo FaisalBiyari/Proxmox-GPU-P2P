@@ -43,7 +43,7 @@ extra="-p2p-$revision-$variant"
 # Avoid inherited make overrides, compiler wrappers and build environment.
 # Use the same explicit environment for every invocation.
 build() {
-    env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME="$dest" \
+    env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 HOME="$dest" \
         /usr/bin/make PYTHON=python3 CC=gcc EXTRAVERSION="$extra" -j1 "$@"
 }
 (
