@@ -1,15 +1,6 @@
 name: test-vllm-serving
+# Focused diagnostic only; qualification.yml runs the complete suite.
 on:
-  push:
-    paths:
-      - 'examples/vllm-*'
-      - 'tests/test_vllm_serve.py'
-      - '.github/workflows/test-vllm-serving.yml'
-  pull_request:
-    paths:
-      - 'examples/vllm-*'
-      - 'tests/test_vllm_serve.py'
-      - '.github/workflows/test-vllm-serving.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,5 +21,3 @@ jobs:
           test "$(id -u)" -ne 0
       - name: Run serving policy regressions
         run: python3 -m unittest discover -s tests -p test_vllm_serve.py -v
-      - name: Run existing unprivileged regressions
-        run: python3 -m unittest discover -s tests -v
