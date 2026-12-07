@@ -102,7 +102,7 @@ unchanged or copy its addresses onto another host.
 
 ## Layout
 
-- `patches/seabios/` — the identity patch (LGPL-3.0) + the exact build config
+- `patches/seabios/` — the identity patch (LGPL-3.0-only) + the exact build config
 - `scripts/` — generator (MIT — the real product), ACS clear, verify, peer3.cu, rccl-check
 - `systemd/` + `hooks/` — optional ordered boot services and managed-VM interlocks
 - `scripts/install-host.py` — maintenance-only file installation and rollback
@@ -111,5 +111,12 @@ unchanged or copy its addresses onto another host.
 
 ## License
 
-Scripts/docs: MIT. `patches/seabios/`: LGPL-3.0-only (SeaBIOS derivative).
-SPDX notes in each header. No warranty — see safety doc.
+Original tooling/docs: MIT. SeaBIOS-derived firmware patch and generated
+firmware header code: LGPL-3.0-only. Upstream SeaBIOS files retain their
+individual license notices. See [LICENSING.md](LICENSING.md),
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES/](LICENSES/).
+
+Do not distribute a ROM without its exact corresponding source and applicable
+notices. CI ROM packages are for private review only; the historical v1.0.0
+release is not cleared for public distribution. Release provenance and physical
+qualification are separate gates. No warranty — see safety doc.
