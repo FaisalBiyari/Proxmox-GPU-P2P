@@ -84,7 +84,7 @@ diff -qr --exclude=out --exclude=.config.old "$built" "$temp/seabios"
     python3 --version
     make --version
     printf 'EXTRAVERSION=%s\n' "$extra"
-    printf 'Build commands: env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME=<source> make PYTHON=python3 CC=gcc EXTRAVERSION=<above> -j1 olddefconfig; repeat for out/autoconf.h and default target\n'
+    printf 'Build commands: env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 HOME=<source> make PYTHON=python3 CC=gcc EXTRAVERSION=<above> -j1 olddefconfig; repeat for out/autoconf.h and default target\n'
 } > "$temp/build-evidence/build.txt"
 for path in LICENSE LICENSING.md THIRD_PARTY_NOTICES.md LICENSES \
     "$patch" patches/seabios/seabios-p2p.config scripts/compile-rom-profile.py \
@@ -110,9 +110,9 @@ Build using a compatible GNU toolchain and Python 3:
   cd seabios
   # Use the exact EXTRAVERSION recorded in build-evidence/build.txt.
   # Set EXTRAVERSION in the shell before these commands.
-  env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME="$PWD" make PYTHON=python3 CC=gcc EXTRAVERSION="$EXTRAVERSION" -j1 olddefconfig
-  env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME="$PWD" make PYTHON=python3 CC=gcc EXTRAVERSION="$EXTRAVERSION" -j1 out/autoconf.h
-  env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC HOME="$PWD" make PYTHON=python3 CC=gcc EXTRAVERSION="$EXTRAVERSION" -j1
+  env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 HOME="$PWD" make PYTHON=python3 CC=gcc EXTRAVERSION="$EXTRAVERSION" -j1 olddefconfig
+  env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 HOME="$PWD" make PYTHON=python3 CC=gcc EXTRAVERSION="$EXTRAVERSION" -j1 out/autoconf.h
+  env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC PYTHONDONTWRITEBYTECODE=1 HOME="$PWD" make PYTHON=python3 CC=gcc EXTRAVERSION="$EXTRAVERSION" -j1
 
 The patched source can be modified and rebuilt. build-evidence/ records
 the original build inputs, versions and binary SHA-256. The clean export uses a deterministic version identifier. The CI rebuild
