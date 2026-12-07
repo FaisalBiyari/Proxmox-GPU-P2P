@@ -1,13 +1,28 @@
 From: Proxmox-GPU-P2P <lab@localhost>
 Subject: [PATCH] pciinit: validate and reserve explicit P2P identity allocations
 
+SPDX-License-Identifier: LGPL-3.0-only
+
 Base: SeaBIOS b52ca86e094d19b58e2304417787e96b940e39c6.
+Proxmox-GPU-P2P modifications: Copyright (c) 2026 Faisal Biyari.
+Retain the upstream copyright and license notices; see COPYING and COPYING.LESSER.
 Default profile is disabled. A generated, reviewed profile is required.
 ---
 diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
 --- a/src/fw/pciinit.c
 +++ b/src/fw/pciinit.c
-@@ -61,9 +61,11 @@
+@@ -1,7 +1,10 @@
+ // Initialize PCI devices (on emulators)
+ //
+ // Copyright (C) 2008  Kevin O'Connor <kevin@koconnor.net>
+ // Copyright (C) 2006 Fabrice Bellard
++// Copyright (c) 2026 Faisal Biyari (P2P modifications)
++// Modified by Proxmox-GPU-P2P, 2026-12-07: explicit identity allocation and readback.
++// SPDX-License-Identifier: LGPL-3.0-only
+ //
+ // This file may be distributed under the terms of the GNU LGPLv3 license.
+ 
+@@ -61,9 +64,11 @@
      struct pci_device *dev;
      int bar;
      u64 size;
@@ -22,7 +37,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      struct hlist_node node;
  };
  
-@@ -892,14 +894,16 @@
+@@ -892,14 +897,16 @@
              if (size == 0)
                  continue;
  
@@ -44,7 +59,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
                  i++;
          }
      }
-@@ -1061,9 +1065,11 @@
+@@ -1061,9 +1068,11 @@
  
  #define PCI_IO_SHIFT            8
  #define PCI_MEMORY_SHIFT        16
@@ -59,7 +74,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
  pci_region_map_one_entry(struct pci_region_entry *entry, u64 addr)
  {
      if (entry->bar >= 0) {
-@@ -1101,20 +1107,30 @@
+@@ -1101,20 +1110,30 @@
      struct hlist_node *n;
      struct pci_region_entry *entry;
      hlist_for_each_entry_safe(entry, n, &r->list, node) {
@@ -97,7 +112,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
          panic("PCI: out of I/O address space\n");
  
      dprintf(1, "PCI: 32: %016llx - %016llx\n", pcimem_start, pcimem_end);
-@@ -1213,8 +1229,11 @@
+@@ -1213,8 +1232,11 @@
          pci_pad_mem64 = 0;
  
      dprintf(1, "=== PCI bus & bridge init ===\n");
@@ -111,7 +126,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      }
      pci_bios_init_bus();
  
-@@ -1226,13 +1245,20 @@
+@@ -1226,13 +1248,20 @@
  
      dprintf(1, "=== PCI new allocation pass #1 ===\n");
      struct pci_bus *busses = malloc_tmp(sizeof(*busses) * (MaxPCIBus + 1));
@@ -141,8 +156,10 @@ diff --git a/src/fw/p2p-identity.h b/src/fw/p2p-identity.h
 new file mode 100644
 --- /dev/null
 +++ b/src/fw/p2p-identity.h
-@@ -0,0 +1,285 @@
-+/* PCI identity allocation for SeaBIOS. LGPL-3.0; see upstream notices.
+@@ -0,0 +1,287 @@
++/* SPDX-License-Identifier: LGPL-3.0-only
++ * Copyright (c) 2026 Faisal Biyari
++ * PCI identity allocation for SeaBIOS; retain upstream license notices.
 + * Included from pciinit.c after the normal sizing functions. */
 +#ifndef P2P_IDENTITY_H
 +#define P2P_IDENTITY_H
@@ -431,8 +448,10 @@ diff --git a/src/fw/p2p-profile.h b/src/fw/p2p-profile.h
 new file mode 100644
 --- /dev/null
 +++ b/src/fw/p2p-profile.h
-@@ -0,0 +1,5 @@
-+/* Safe default; replace only with a validated host-specific generated header. */
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: LGPL-3.0-only
++ * Copyright (c) 2026 Faisal Biyari
++ * Safe default; replace only with a validated host-specific generated header. */
 +#ifndef P2P_PROFILE_H
 +#define P2P_PROFILE_H
 +#define P2P_PROFILE_ENABLED 0
