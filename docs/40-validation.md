@@ -33,8 +33,11 @@
    against the hardware baseline and verify actual route evidence. A log
    match or normalized busbw alone is not proof of physical routing.
 
-6. **Application** — your serving/training stack; examples/vllm-tp4-serve.sh
-   for the shape of a rollout (transport check inside).
+6. **Application** — follow [46-vllm-serving.md](46-vllm-serving.md) for the
+   authenticated loopback-only TP4 serving example, with original RCCL tuning.
+   Require an actual API authentication/readiness check and a known inference
+   request. Review the serving communicator transport independently; process
+   launch or a single P2P log line is not qualification.
 
 ## If a rung fails
 → docs/50-troubleshooting.md (symptom table). Do not "benchmark anyway":
