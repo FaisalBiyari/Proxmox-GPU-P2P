@@ -1,0 +1,73 @@
+# Changelog
+
+## Unreleased — hardened source candidate
+
+This is not a released version and is not hardware-qualified. The
+repository remains subject to [RELEASE.md](RELEASE.md).
+
+### Safety and deployment
+
+- Explicit, complete GPU ownership sets and managed VM pre-start checks;
+  verify current/pending and live claims, dedicated physical chains,
+  VFIO binding, reset interfaces and sealed deployment bundles.
+- Opt-in, scoped ACS bridge policy with readback, boot-local original
+  values and restoration. Relaxing ACS deliberately weakens DMA isolation.
+- Opt-in, exact-inventory BAR recovery with one-attempt parent-bus rescan,
+  failure interlocks and boot/config-bound readiness.
+- Inert defaults; the historical lab configuration is not an authorization.
+- Transactional maintenance-only host installer, configuration preservation,
+  hashed snapshots, interrupted transaction recovery and explicit rollback.
+- Optional ordered systemd services; no automatic PCI recovery dependency.
+
+### Firmware and validation
+
+- Pinned SeaBIOS patch with generated profiles, checked topology, BAR
+  sizes, windows, aperture and readback. Inert default and fail-closed
+  mismatch handling.
+- Per-VM generator checks live resource ranges and reviewed guest bounds,
+  creates matching firmware and guest manifest artifacts, and verifies
+  the sealed bundle and maintenance-only effective QEMU command.
+- Version-2 guest manifest, current-boot PCI and bridge identity verification,
+  KFD/DRM association and readable kernel diagnostic checks.
+- Raw HIP validation of every directed pair and three modes, with full
+  owner-local numerical readback and separate timing.
+- RCCL numerical all-rank FP32 SUM validation and conservative separate
+  transport evidence audit.
+- Authenticated loopback-only vLLM TP4 example with reviewed local models,
+  foreground supervision and independent API readiness check.
+
+### Build, licensing and CI
+
+- Original tooling remains MIT; firmware modifications retain LGPLv3
+  terms and upstream attribution. Include GPL/LGPL texts and third-party
+  notices; external distribution review remains required.
+- CI-only ROMs built twice per variant from clean exports, matching
+  same-toolchain hashes and normalized configs, corresponding-source
+  archives, strict evidence manifest and private artifact controls.
+- Unified qualification workflow on every push/pull request, with full
+  privilege-partitioned Python coverage, native HIP compile, CPU Gloo
+  tests, firmware smoke boots, and required aggregate result.
+- Compatibility matrix, physical qualification runbook and private report
+  template. Historical results are not evidence of current qualification.
+
+### Migration and outstanding gates
+
+Existing deployments require a reviewed migration of all companion
+tools/configuration and regeneration of per-VM bundles and profiles.
+Do not deploy legacy address-only verification or reuse unreviewed ROMs.
+See [docs/33-installation.md](docs/33-installation.md),
+[docs/32-generator.md](docs/32-generator.md) and
+[docs/49-hardware-qualification.md](docs/49-hardware-qualification.md).
+
+No physical configuration has completed the current hardware protocol.
+Historical assets and retained artifacts need private archival/cleanup,
+history and licensing review before publication. CI is not release
+authorization. No new release tag is created by this changelog.
+
+## v1.0.0 — historical private release
+
+Earlier reference-lab implementation and benchmark observations. The
+historical ROM and source-to-binary relationship have not been qualified
+against the current release gates. See [RELEASE.md](RELEASE.md) for the
+preserved tag/asset evidence and publication hold. The tag remains
+unchanged; do not distribute or deploy its binary as a universal ROM.
