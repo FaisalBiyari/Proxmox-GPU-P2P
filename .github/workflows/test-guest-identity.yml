@@ -1,23 +1,6 @@
 name: test-guest-identity
+# Focused diagnostic only; qualification.yml runs the complete suite.
 on:
-  push:
-    paths:
-      - 'scripts/verify-identity.*'
-      - 'scripts/gen-vm-args.py'
-      - 'scripts/compile-rom-profile.py'
-      - 'tests/test_guest_identity.py'
-      - 'tests/test_gen_vm_args.py'
-      - 'tests/fixtures/**'
-      - '.github/workflows/test-guest-identity.yml'
-  pull_request:
-    paths:
-      - 'scripts/verify-identity.*'
-      - 'scripts/gen-vm-args.py'
-      - 'scripts/compile-rom-profile.py'
-      - 'tests/test_guest_identity.py'
-      - 'tests/test_gen_vm_args.py'
-      - 'tests/fixtures/**'
-      - '.github/workflows/test-guest-identity.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,5 +18,5 @@ jobs:
           python3 -m py_compile scripts/verify-identity.py
           bash scripts/verify-identity.sh --help
           if bash scripts/verify-identity.sh 2:0xc0000000000; then exit 1; fi
-      - name: Run all offline Python regressions
-        run: python3 -m unittest discover -s tests -v
+      - name: Run guest identity regressions
+        run: python3 -m unittest discover -s tests -p test_guest_identity.py -v
