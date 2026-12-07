@@ -64,6 +64,20 @@ review and hardware qualification are independent gates. Do not make
 the private repository public until historical releases and artifacts
 have been addressed as well.
 
+## Upstream notice inventory and review
+
+The firmware CI packages include build-evidence/upstream-notices.json,
+containing the pinned upstream revision, SHA-256 of every tracked upstream
+file as present during the build, and matching notice lines. The separately
+added firmware headers are retained in the modified tree and carry their
+own SPDX notices. The inventory is deliberately not a license classifier;
+no matching notice is not permission to redistribute. Review the original
+file notices and applicable license texts, resolve ambiguous terms, and
+record the decision for each covered component before external firmware
+or complete upstream-source distribution. Preserve the reviewed evidence
+with the exact release package. Do not treat a passing CI check as legal
+clearance. CI artifact publication remains limited to private review.
+
 ## Historical v1.0.0
 
 The legacy tag and attached ROM predate these controls. The recorded
