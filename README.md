@@ -86,6 +86,10 @@ unchanged or copy its addresses onto another host.
 8. **Validate RCCL**: follow [docs/44-rccl-validation.md](docs/44-rccl-validation.md)
    for the all-rank FP32 SUM test and separate per-rank channel evidence audit.
    Both gates must pass before application testing.
+9. **Serve the model**: follow [docs/46-vllm-serving.md](docs/46-vllm-serving.md)
+   for the authenticated loopback-only TP4 launcher, private key, readiness
+   check and supervised operation. Review serving transport independently;
+   remote access requires a separately reviewed authenticated gateway.
 
 ## Hardware matrix
 
@@ -102,7 +106,7 @@ unchanged or copy its addresses onto another host.
 - `scripts/` — generator (MIT — the real product), ACS clear, verify, peer3.cu, rccl-check
 - `systemd/` + `hooks/` — optional ordered boot services and managed-VM interlocks
 - `scripts/install-host.py` — maintenance-only file installation and rollback
-- `examples/` — vLLM serve template (plain-RCCL default; atomic caveats inside)
+- `examples/` — authenticated local TP4 vLLM launcher and API readiness probe
 - `docs/` — theory, build, config, validation, troubleshooting, safety
 
 ## License
