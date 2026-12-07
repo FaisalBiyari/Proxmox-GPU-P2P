@@ -2,8 +2,9 @@
 
 **Switch-local GPU peer-to-peer inside Proxmox VMs.**
 
-The reference lab demonstrated the mechanism; the hardened firmware revision
-is awaiting physical hardware qualification.
+The reference lab demonstrated the mechanism; the hardened firmware and
+full-buffer numerical validation harness await physical GPU qualification.
+Historical benchmark numbers below are not results of the new harness.
 
 Vanilla VFIO passthrough caps guest GPU↔GPU bandwidth at the PCIe uplink
 (hairpinning every peer TLP up to the CPU's IOMMU and back). This repo makes
@@ -16,7 +17,7 @@ can believe.
 | Result (reference lab, 4× AMD V620 on a PLX switch) | |
 |---|---|
 | Raw P2P, all 12 directions | **10.1–11.6 GiB/s** (was 4.9) |
-| Destination-verified SM copy | **0 mismatches / 4 M words per pair** |
+| Historical destination-checked SM stores | **0 mismatches / 4 M words per pair** (legacy harness; not full numerical qualification) |
 | RCCL allreduce busbw (TP4) | **11.44 GiB/s** (`via P2P/IPC`, was 1.31 SHM) |
 | vLLM 27B fp16 TP4 decode | **47.2 t/s @1K · 41.6 t/s @240K** |
 | Reference bare-metal | 12.23 GiB/s → in-VM now ≈ 96 % |
@@ -73,8 +74,10 @@ unchanged or copy its addresses onto another host.
    reviewed set-specific ROM, seal its digest, verify the deployment bundle
    and effective VM configuration, and pre-bind GPUs with workloads stopped
 6. **Boot & verify** (guest): `scripts/verify-identity.sh <bus:addr …>` → PASS
-7. **Prove it**: build `scripts/peer3.cu` (`hipcc`) → all pairs high &
-   `wrong=0`; run `scripts/rccl-check.py` → `via P2P/IPC`
+7. **Validate raw P2P**: follow [docs/42-raw-p2p.md](docs/42-raw-p2p.md);
+   require exit 0 and complete `PEER3: PASS` for all directed pairs and
+   three transfer modes. Compare bandwidth against actual hardware baselines.
+   Then validate RCCL with `scripts/rccl-check.py`.
 
 ## Hardware matrix
 

@@ -12,11 +12,14 @@
 3. **HSA sees peers** (guest)
    `rocm-smi --showproductname` lists all GPUs; dmesg: `kdb` count 0.
 
-4. **Raw P2P + destination verification** (guest)
-   `hipcc -O2 peer3.cu -o peer3 && ./peer3`
-   - bandwidth: expect ≥ switch-local class (ours: 10+ GiB/s @32G-BAR AMD)
-   - **`wrong=0` on every pair** — non-negotiable; fast-into-nowhere is the
-     signature failure of this whole technique.
+4. **Raw P2P numerical validation** (guest)
+   Follow [42-raw-p2p.md](42-raw-p2p.md). Build with `hipcc -std=c++17 -O2 scripts/peer3.cu -o peer3`;
+   run `./peer3 --devices N` (replace N with the exact expected count).
+   Require exit 0, final `PEER3: PASS`, and full directed-matrix counts for
+   HIP peer-copy, kernel stores and kernel loads. Every trial must report
+   `wrong=0`, including source preservation and guard checks. Compare PCI
+   identities with the guest bundle. Evaluate bandwidth separately against
+   measured baselines; do not infer SDMA or switch-local routing from numerical PASS.
 
 5. **Collective transport** (guest)
    `NCCL_DEBUG=INFO torchrun --nproc-per-node N rccl-check.py --ranks N`

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT
+// CPU-only tests of the same numerical oracle and orchestration used by HIP.
+#include "../scripts/peer3-core.hpp"
+#include <cassert>
+#include <memory>
+#include <set>
+
+using namespace peer3;
+
+enum class Fault {
+    none, no_copy, last_word, prefix, suffix, source, short_read,
+    stale_pattern, bad_initialize, invalid_time, cleanup, wrong_mode
+};
+
+struct FakePair {
+    int a,b;
+    std::size_t words;
+    Fault fault;
+    std::vector<Word> src,dst;
+    std::vector<Mode>& executed;
+    unsigned& closed;
+    Word seed=0;
+
+    FakePair(int aa,int bb,std::size_t w,Fault f,std::vector<Mode>& modes,unsigned& c)
+        : a(aa),b(bb),words(w),fault(f),src(total_words(w)),dst(total_words(w)),
+          executed(modes),closed(c) {}
+
+    void initialize(Buffer which,Word s,bool poison) {
+        seed=s;
+        auto& v=which==Buffer::source?src:dst;
+        for(std::size_t i=0;i<v.size();++i)
+            v[i]=expected_word(i,words,s,which,poison);
+        if(fault==Fault::bad_initialize) v[guard_words]^=1;
+    }
+    void read(Buffer which,std::size_t offset,std::size_t count,Word* out) {
+        auto& v=which==Buffer::source?src:dst;
+        if(fault==Fault::short_read) --count;
+        std::copy_n(v.data()+offset,count,out);
+    }
+    double transfer(Mode mode) {
+        executed.push_back(mode);
+        if(fault!=Fault::no_copy && !(fault==Fault::wrong_mode && mode==Mode::load))
+            std::copy_n(src.begin()+guard_words,words,dst.begin()+guard_words);
+        switch(fault) {
+        case Fault::last_word: dst[guard_words+words-1]^=1; break;
+        case Fault::prefix: dst[0]^=1; break;
+        case Fault::suffix: dst.back()^=1; break;
+        case Fault::source: src[guard_words+words/2]^=1; break;
+        case Fault::stale_pattern:
+            for(std::size_t i=0;i<words;++i)
+                dst[guard_words+i]=expected_word(guard_words+i,words,seed-1,Buffer::source,false);
+            break;
+        default: break;
+        }
+        return fault==Fault::invalid_time?0.0:0.001;
+    }
+    void close() {
+        require(fault!=Fault::cleanup,"cleanup failed");
+        ++closed;
+    }
+};
+
+struct FakeBackend {
+    int n=2;
+    bool supported=true;
+    Fault fault=Fault::none;
+    unsigned opens=0,closed=0;
+    std::set<std::pair<int,int>> queried,opened;
+    std::vector<Mode> executed;
+    int count(){return n;}
+    bool can_access(int a,int b){queried.emplace(a,b);return supported;}
+    std::unique_ptr<FakePair> open(int a,int b,std::size_t w) {
+        ++opens;
+        opened.emplace(a,b);
+        return std::make_unique<FakePair>(a,b,w,fault,executed,closed);
+    }
+};
+
+template<class F> void rejects(F f,const std::string& needle) {
+    try { f(); }
+    catch(const std::exception& e) {
+        require(std::string(e.what()).find(needle)!=std::string::npos,
+                std::string("unexpected error: ")+e.what());
+        return;
+    }
+    throw std::runtime_error("expected rejection: "+needle);
+}
+
+Options options(std::initializer_list<const char*> args) {
+    std::vector<const char*> v{"peer3"};
+    v.insert(v.end(),args.begin(),args.end());
+    return parse(static_cast<int>(v.size()),v.data());
+}
+
+void cli() {
+    assert(options({"--help"}).help);
+    auto o=options({"--devices","4","--size-mib","1","--iters","2","--warmup","0"});
+    assert(o.devices==4 && o.size_mib==1 && o.iters==2 && o.warmup==0);
+    rejects([]{options({});},"--devices");
+    rejects([]{options({"--devices","1"});},"--devices");
+    rejects([]{options({"--devices","9"});},"out of range");
+    rejects([]{options({"--devices","2","--size-mib","0"});},"positive");
+    rejects([]{options({"--devices","2","--iters","0"});},"positive");
+    rejects([]{options({"--devices","2","--seed","4294967296"});},"out of range");
+    rejects([]{options({"--devices","2","--size-mib","1.5"});},"decimal");
+    rejects([]{options({"--devices","2","--devices","2"});},"duplicate");
+    rejects([]{options({"--devices"});},"missing value");
+    rejects([]{options({"--devices","2","--skip","1"});},"unknown option");
+}
+
+void patterns() {
+    constexpr std::size_t words=12345;
+    std::set<Word> seeds;
+    for(int a=0;a<8;++a) for(int b=0;b<8;++b) if(a!=b)
+        for(Mode m:modes) for(unsigned i=0;i<15;++i)
+            assert(seeds.insert(trial_seed(0,a,b,m,i)).second);
+    std::set<Word> seen;
+    for(std::size_t i=guard_words;i<guard_words+words;++i) {
+        auto v=expected_word(i,words,123,Buffer::source,false);
+        assert(seen.insert(v).second);
+        assert(v==expected_word(i,words,123,Buffer::destination,false));
+        assert(v!=expected_word(i,words,123,Buffer::destination,true));
+        assert(v!=expected_word(i,words,124,Buffer::source,false));
+    }
+    for(auto i:{std::size_t{0},guard_words-1,guard_words+words,total_words(words)-1}) {
+        auto v=expected_word(i,words,123,Buffer::destination,false);
+        assert(v==expected_word(i,words,123,Buffer::destination,true));
+        assert(v!=expected_word(i,words,123,Buffer::source,false));
+    }
+}
+
+void good_matrix() {
+    FakeBackend b;
+    b.n=4;
+    auto o=options({"--devices","4","--size-mib","1","--iters","2","--warmup","1"});
+    std::ostringstream log;
+    auto c=run_all(b,o,log);
+    assert(c.pairs==12 && c.transfers==108 && c.timed==72);
+    assert(b.opens==12 && b.closed==12 && b.queried==b.opened);
+    for(auto m:modes) assert(std::count(b.executed.begin(),b.executed.end(),m)==36);
+}
+
+void preflight() {
+    FakeBackend b;
+    auto o=options({"--devices","2","--size-mib","1","--iters","1"});
+    std::ostringstream log;
+    b.n=1;
+    rejects([&]{run_all(b,o,log);},"count");
+    assert(b.opens==0);
+    b.n=2;b.supported=false;
+    rejects([&]{run_all(b,o,log);},"peer access unavailable");
+    assert(b.opens==0);
+}
+
+void faults() {
+    auto o=options({"--devices","2","--size-mib","1","--iters","1","--warmup","0"});
+    for(auto f:{Fault::no_copy,Fault::last_word,Fault::prefix,Fault::suffix,
+                Fault::source,Fault::short_read,Fault::stale_pattern,Fault::bad_initialize,
+                Fault::invalid_time,Fault::cleanup,Fault::wrong_mode}) {
+        FakeBackend b;b.fault=f;
+        std::ostringstream log;
+        std::string needle="wrong=";
+        if(f==Fault::invalid_time) needle="duration";
+        if(f==Fault::cleanup) needle="cleanup failed";
+        rejects([&]{run_all(b,o,log);},needle);
+        assert(b.opens==1 && b.closed==0);
+    }
+}
+
+void chunk_tail() {
+    // A failure beyond the first host readback chunk must still be caught.
+    std::vector<Mode> modes_seen;
+    unsigned closed=0;
+    FakePair p(0,1,chunk_words+7,Fault::last_word,modes_seen,closed);
+    p.initialize(Buffer::source,1,false);
+    p.initialize(Buffer::destination,1,true);
+    p.transfer(Mode::copy);
+    rejects([&]{verify(p,Buffer::destination,p.words,1,false,"tail");},"wrong=1");
+}
+
+void timing() {
+    assert(throughput(1024*mib,1)==1);
+    auto s=summarize({4,2,1,3});
+    assert(s.min==1 && s.median==2.5 && s.max==4);
+    rejects([]{throughput(1,0);},"duration");
+    rejects([]{throughput(1,std::numeric_limits<double>::infinity());},"duration");
+    rejects([]{summarize({});},"missing");
+}
+
+int main() {
+    cli();patterns();good_matrix();preflight();faults();chunk_tail();timing();
+    std::cout<<"PEER3 CPU CONTRACT: PASS (7 test groups, 11 injected fault modes)\n";
+}

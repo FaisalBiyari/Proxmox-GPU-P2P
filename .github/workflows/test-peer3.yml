@@ -1,0 +1,48 @@
+name: test-peer3
+on:
+  push:
+    paths:
+      - 'scripts/peer3*'
+      - 'tests/test_peer3.cpp'
+      - '.github/workflows/test-peer3.yml'
+  pull_request:
+    paths:
+      - 'scripts/peer3*'
+      - 'tests/test_peer3.cpp'
+      - '.github/workflows/test-peer3.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cpu-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and run host numerical contract
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all tests/test_peer3.cpp -o /tmp/test-peer3
+          /tmp/test-peer3
+  hip-compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install distribution HIP toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hipcc libamdhip64-dev
+      - name: Compile actual AMD device kernels and link
+        env:
+          HIP_PLATFORM: amd
+        run: |
+          hipcc --version
+          hipcc -std=c++17 -O2 --offload-arch=gfx1030 scripts/peer3.cu -o /tmp/peer3
+          /tmp/peer3 --help
+          if /tmp/peer3 --devices 1; then exit 1; fi
+          if /tmp/peer3 --devices 2 --iters 0; then exit 1; fi
+          echo 'HIP BUILD PASS; no physical GPUs or peer transfers tested'

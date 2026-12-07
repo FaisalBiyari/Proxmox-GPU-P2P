@@ -35,9 +35,11 @@
   Resolve the discrepancy while the VM is stopped using the supported qm
   configuration interface, then compare `qm config <vmid> --current 1` and
   `qm config <vmid>`. Do not edit a live VM configuration to bypass the guard.
-- **All fast but output garbage** (`wrong>0`) → identity table shifted a
+- **Raw peer test fails** (`wrong>0`, HIP error, or missing `PEER3: PASS`) → identity table shifted a
   slot or other identity/data error. Stop and compare actual host and
-  guest mapping. The hardened firmware rejects detectable topology errors.
+  guest mapping. Check the failing mode, pair and trial in the log; do not
+  accept partial results or start RCCL. See [42-raw-p2p.md](42-raw-p2p.md).
+  The hardened firmware rejects detectable topology errors.
 - **Host rebooted and GPUs now show `VENDOR_ID=ffff`** → power/link event;
   cold cycle; if repeated, suspect physical (riser/cable), not software.
 

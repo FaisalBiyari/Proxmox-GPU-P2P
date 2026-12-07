@@ -1,76 +1,207 @@
-/* peer3.cu — raw P2P bandwidth + DESTINATION-VERIFY benchmark (MIT).
- *
- * For each ordered GPU pair:
- *   1) copy buffer A on src GPU into peer's memory (hipMemcpyPeer: CE path)
- *      -> bandwidth
- *   2) fill buffer B on src GPU, launch a kernel on the PEER that reads B
- *      through the peer-mapped window and SM-copies it back (SM path)
- *      -> bandwidth AND destination verification (pattern check on return)
- *
- * The verification is the point: a mis-mapped identity BAR still "copies"
- * fast — but into the wrong place, or nothing. wrong=0 is the only number
- * that proves the address you benchmarked is the memory you think it is.
- *
- * Build (in the VM, ROCm present):  hipcc -O2 peer3.cu -o peer3
- */
+// SPDX-License-Identifier: MIT
+// Raw HIP P2P validation. Build: hipcc -std=c++17 -O2 peer3.cu -o peer3
 #include <hip/hip_runtime.h>
-#include <cstdio>
-#include <ctime>
-#define CK(x) do{ hipError_t e=(x); if(e){printf("ERR %s @%d: %s\n",#x,__LINE__,hipGetErrorString(e)); return 1;} }while(0)
-#define PATTERN(i,salt)  (0x5A000000u ^ ((unsigned)(i)*2654435761u) ^ ((salt)<<16))
-#define VERIFY_BYTES (16u<<20)   // 4M words checked
+#include "peer3-core.hpp"
 
-__global__ void writer(unsigned* buf, size_t nwords, unsigned salt){
-  size_t i = blockIdx.x*(size_t)blockDim.x + threadIdx.x;
-  size_t stride = (size_t)gridDim.x*blockDim.x;
-  for(; i<nwords; i+=stride) buf[i] = PATTERN(i, salt);
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <set>
+
+namespace {
+using namespace peer3;
+
+void check(hipError_t status, const char* operation) {
+    if (status != hipSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + hipGetErrorString(status));
 }
-__global__ void verifier(const unsigned* buf, size_t nwords, unsigned salt,
-                         unsigned long long* wrong, unsigned stamp){
-  size_t i = blockIdx.x*(size_t)blockDim.x + threadIdx.x;
-  size_t stride = (size_t)gridDim.x*blockDim.x;
-  unsigned long long w=0;
-  for(; i<nwords; i+=stride) if(buf[i] != PATTERN(i,salt)) w++;
-  __shared__ unsigned long long bw[256];
-  bw[threadIdx.x]=w; __syncthreads();
-  if(threadIdx.x==0){ for(int t=1;t<256;t++) bw[0]+=bw[t];
-                      if(bw[0]) atomicAdd(wrong, bw[0]); }
-  __syncthreads();
-  // NOTE: wrong[] must be zeroed before launch. Stamp = last clean block to
-  // retire; a later failing block overwrites it with 0 (any stamp==0 = fail).
-  if(threadIdx.x==0){ if(bw[0]==0) atomicExch(&wrong[1], stamp);
-                     else          atomicExch(&wrong[1], 0ULL); }
+#define HIP_CHECK(call) check((call), #call)
+
+__global__ void initialize_words(Word* p, std::size_t total, std::size_t words,
+                                 Word seed, Buffer buffer, bool poison) {
+    for (std::size_t i = std::size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+         i < total; i += std::size_t(gridDim.x)*blockDim.x)
+        p[i] = expected_word(i, words, seed, buffer, poison);
 }
-__global__ void filler(unsigned* buf, size_t nwords, unsigned v){
-  size_t i = blockIdx.x*(size_t)blockDim.x + threadIdx.x;
-  size_t stride = (size_t)gridDim.x*blockDim.x;
-  for(; i<nwords; i+=stride) buf[i]=v;
+
+// The same kernel is used with different execution devices. The store
+// case loads local source memory and writes remote destination memory;
+// the load case reads remote source memory and writes local destination.
+__global__ void copy_words(Word* dst, const Word* src, std::size_t words) {
+    for (std::size_t i = std::size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+         i < words; i += std::size_t(gridDim.x)*blockDim.x)
+        dst[i] = src[i];
 }
-double now(){ timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec+1e-9*ts.tv_nsec; }
-int main(){
-  int n=0; CK(hipGetDeviceCount(&n)); printf("devices=%d\n",n);
-  const size_t SZ = (size_t)512<<20; size_t NW = VERIFY_BYTES/4;
-  for(int a=0;a<n;a++) for(int b=0;b<n;b++){
-    if(a==b) continue;
-    CK(hipSetDevice(a)); CK(hipDeviceEnablePeerAccess(b,0));
-    CK(hipSetDevice(b)); void* dst; CK(hipMalloc(&dst, SZ)); unsigned long long* cnt; CK(hipMalloc(&cnt, 64));
-    // seed with garbage FROM B (so "0x5A.." can only come from A)
-    filler<<<256,256>>>((unsigned*)dst, NW, 0xDEADBEEFu); CK(hipDeviceSynchronize());
-    CK(hipSetDevice(a)); void* src; CK(hipMalloc(&src, SZ));
-    // --- V-12 copy-engine bandwidth A->B
-    double t0=now(); CK(hipMemcpyPeer(dst,b,src,a,SZ)); CK(hipSetDevice(b)); CK(hipDeviceSynchronize()); CK(hipSetDevice(a));
-    double dt=now()-t0; double gib=(SZ/1073741824.0)/dt;
-    // --- V-13a: SM direct stores through peer window (NCCL-style writes)
-    CK(hipSetDevice(b)); filler<<<256,256>>>((unsigned*)dst, NW, 0xDEADBEEFu); CK(hipDeviceSynchronize());
-    CK(hipSetDevice(a)); writer<<<256,256>>>((unsigned*)dst, NW, (unsigned)(a*16+b)); CK(hipDeviceSynchronize());
-    CK(hipSetDevice(b)); CK(hipMemset(cnt,0,64));
-    verifier<<<256,256>>>((const unsigned*)dst, NW, (unsigned)(a*16+b), cnt, 0xB0B0u+a*256+b);
-    CK(hipDeviceSynchronize());
-    unsigned long long hc[2]; CK(hipMemcpy(hc,cnt,16,hipMemcpyDeviceToHost));
-    printf("pair %d->%d  memcpyPeer=%6.2f GiB/s  SMstore_verify_wrong=%llu verified_by_B=%s\n",
-           a,b,gib, hc[0], (hc[1]==0xB0B0u+a*256+b)?"YES":"NO");
-    CK(hipFree(src)); CK(hipSetDevice(b)); CK(hipFree(dst));
-    CK(hipSetDevice(a)); (void)hipDeviceDisablePeerAccess(b);
-  }
-  printf("DONE\n"); return 0;
+
+constexpr unsigned threads = 256;
+unsigned blocks(std::size_t words) {
+    return static_cast<unsigned>(std::min<std::size_t>((words+threads-1)/threads, 4096));
+}
+
+// Every allocation/stream is owned by exactly one GPU. Explicit cleanup
+// errors propagate; the destructor retries outstanding cleanup best-effort.
+class HipPair {
+    int a_, b_;
+    std::size_t words_, total_;
+    Word *src_ = nullptr, *dst_ = nullptr;
+    hipStream_t sa_ = nullptr, sb_ = nullptr;
+    bool enabled_ab_ = false, enabled_ba_ = false;
+
+    void enable(int a, int b, bool& owned) {
+        HIP_CHECK(hipSetDevice(a));
+        auto rc = hipDeviceEnablePeerAccess(b,0);
+        if (rc == hipErrorPeerAccessAlreadyEnabled) {
+            // Do not disable an existing mapping we did not create.
+            (void)hipGetLastError();
+            return;
+        }
+        check(rc, "hipDeviceEnablePeerAccess");
+        owned = true;
+    }
+
+    void release(bool strict) {
+        std::string first;
+        auto attempt = [&](int device, auto op, const char* label) {
+            auto rc = hipSetDevice(device);
+            if (rc == hipSuccess) rc = op();
+            if (rc != hipSuccess && first.empty())
+                first = std::string(label) + ": " + hipGetErrorString(rc);
+        };
+        // Drain both streams even on a partially failed transfer.
+        if (sa_) attempt(a_, [&]{return hipStreamSynchronize(sa_);}, "source stream drain");
+        if (sb_) attempt(b_, [&]{return hipStreamSynchronize(sb_);}, "destination stream drain");
+        if (src_) attempt(a_, [&]{auto r=hipFree(src_); if(r==hipSuccess) src_=nullptr; return r;}, "source free");
+        if (dst_) attempt(b_, [&]{auto r=hipFree(dst_); if(r==hipSuccess) dst_=nullptr; return r;}, "destination free");
+        if (sa_) attempt(a_, [&]{auto r=hipStreamDestroy(sa_); if(r==hipSuccess) sa_=nullptr; return r;}, "source stream destroy");
+        if (sb_) attempt(b_, [&]{auto r=hipStreamDestroy(sb_); if(r==hipSuccess) sb_=nullptr; return r;}, "destination stream destroy");
+        if (enabled_ab_) attempt(a_, [&]{auto r=hipDeviceDisablePeerAccess(b_); if(r==hipSuccess) enabled_ab_=false; return r;}, "disable A->B");
+        if (enabled_ba_) attempt(b_, [&]{auto r=hipDeviceDisablePeerAccess(a_); if(r==hipSuccess) enabled_ba_=false; return r;}, "disable B->A");
+        if (!first.empty()) {
+            if (strict) throw std::runtime_error("cleanup failed: " + first);
+            std::fprintf(stderr, "cleanup warning: %s\n", first.c_str());
+        }
+    }
+
+public:
+    HipPair(int a, int b, std::size_t words)
+        : a_(a), b_(b), words_(words), total_(total_words(words)) {
+        try {
+            enable(a_,b_,enabled_ab_);
+            enable(b_,a_,enabled_ba_);
+            HIP_CHECK(hipSetDevice(a_));
+            HIP_CHECK(hipStreamCreateWithFlags(&sa_,hipStreamNonBlocking));
+            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&src_),total_*sizeof(Word)));
+            HIP_CHECK(hipSetDevice(b_));
+            HIP_CHECK(hipStreamCreateWithFlags(&sb_,hipStreamNonBlocking));
+            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&dst_),total_*sizeof(Word)));
+        } catch (...) {
+            release(false);
+            throw;
+        }
+    }
+    HipPair(const HipPair&) = delete;
+    HipPair& operator=(const HipPair&) = delete;
+    ~HipPair() noexcept {
+        try { release(false); }
+        catch (...) { std::fprintf(stderr,"cleanup failed during exception handling\n"); }
+    }
+    void close() { release(true); }
+
+    void initialize(Buffer buffer, Word seed, bool poison) {
+        const bool source = buffer == Buffer::source;
+        const auto stream = source ? sa_ : sb_;
+        HIP_CHECK(hipSetDevice(source ? a_ : b_));
+        hipLaunchKernelGGL(initialize_words,dim3(blocks(total_)),dim3(threads),0,stream,
+                           source ? src_ : dst_,total_,words_,seed,buffer,poison);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipStreamSynchronize(stream));
+    }
+
+    void read(Buffer buffer, std::size_t offset, std::size_t count, Word* out) {
+        const bool source = buffer == Buffer::source;
+        require(offset <= total_ && count <= total_-offset,"read outside allocation");
+        HIP_CHECK(hipSetDevice(source ? a_ : b_));
+        HIP_CHECK(hipMemcpy(out,(source ? src_ : dst_)+offset,count*sizeof(Word),
+                            hipMemcpyDeviceToHost));
+    }
+
+    double transfer(Mode mode) {
+        Word* dst = dst_+guard_words;
+        const Word* src = src_+guard_words;
+        const bool load = mode == Mode::load;
+        const auto stream = load ? sb_ : sa_;
+        HIP_CHECK(hipSetDevice(load ? b_ : a_));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        // Wall-clock enqueue + completion, not kernel-only time. All fills
+        // and full host readbacks are outside this measured interval.
+        const auto start = std::chrono::steady_clock::now();
+        if (mode == Mode::copy) {
+            HIP_CHECK(hipMemcpyPeerAsync(dst,b_,src,a_,words_*sizeof(Word),stream));
+        } else {
+            hipLaunchKernelGGL(copy_words,dim3(blocks(words_)),dim3(threads),0,stream,
+                               dst,src,words_);
+            HIP_CHECK(hipGetLastError());
+        }
+        HIP_CHECK(hipStreamSynchronize(stream));
+        const auto end = std::chrono::steady_clock::now();
+        return std::chrono::duration<double>(end-start).count();
+    }
+};
+
+struct HipBackend {
+    int count() {
+        int n = 0;
+        HIP_CHECK(hipGetDeviceCount(&n));
+        return n;
+    }
+    bool can_access(int a,int b) {
+        int supported = 0;
+        HIP_CHECK(hipDeviceCanAccessPeer(&supported,a,b));
+        return supported == 1;
+    }
+    std::unique_ptr<HipPair> open(int a,int b,std::size_t words) {
+        return std::make_unique<HipPair>(a,b,words);
+    }
+};
+
+void report_devices(int n) {
+    int runtime=0, driver=0;
+    HIP_CHECK(hipRuntimeGetVersion(&runtime));
+    HIP_CHECK(hipDriverGetVersion(&driver));
+    std::cout << "HIP runtime=" << runtime << " driver=" << driver << '\n';
+    std::set<std::string> ids;
+    for(int i=0;i<n;++i) {
+        hipDeviceProp_t prop{};
+        char bdf[32]{};
+        HIP_CHECK(hipGetDeviceProperties(&prop,i));
+        HIP_CHECK(hipDeviceGetPCIBusId(bdf,sizeof(bdf),i));
+        require(bdf[0] && ids.insert(bdf).second,"missing or duplicate PCI identity");
+        std::cout << "GPU " << i << " pci=" << bdf << " name=" << prop.name
+                  << " arch=" << prop.gcnArchName << " VRAM_bytes=" << prop.totalGlobalMem << '\n';
+    }
+}
+
+} // namespace
+
+int main(int argc,char** argv) {
+    try {
+        const auto o=peer3::parse(argc,argv);
+        if(o.help) { peer3::usage(std::cout); return 0; }
+        HipBackend backend;
+        const int n=backend.count();
+        peer3::require(n==static_cast<int>(o.devices),"visible GPU count differs from expected count");
+        report_devices(n);
+        std::cout << "CONFIG devices=" << n << " size_MiB=" << o.size_mib
+                  << " warmup=" << o.warmup << " iters=" << o.iters
+                  << " seed=" << o.seed << " timing=host_enqueue_to_stream_completion"
+                  << " verification=full_owner_local_CPU_readback\n" << std::flush;
+        const auto counts=peer3::run_all(backend,o,std::cout);
+        std::cout << "PEER3: PASS pairs=" << counts.pairs
+                  << " verified_transfers=" << counts.transfers
+                  << " timed_transfers=" << counts.timed << " wrong=0\n" << std::flush;
+        return 0;
+    } catch(const std::exception& e) {
+        std::fprintf(stderr,"PEER3: FAIL: %s\n",e.what());
+        return 1;
+    }
 }
