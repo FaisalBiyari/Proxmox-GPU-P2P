@@ -3,7 +3,11 @@
 ## Prereqs (host)
 - Start with the inert template and [34-configuration.md](34-configuration.md).
   Review and populate the actual host configuration, not the lab addresses.
-- IOMMU on (`amd_iommu=on iommu=pt`; verify `dmesg | grep -Ei 'AMD-Vi|DMAR'`).
+- Confirm the platform IOMMU is enabled and functional. Inspect the existing
+  host boot configuration, kernel logs and IOMMU groups (`DMAR` on Intel,
+  `AMD-Vi` on AMD). Do not copy kernel command-line flags between platforms;
+  this guide does not require a particular pass-through/default-domain mode.
+  IOMMU enablement does not preserve isolation when ACS redirects are relaxed.
 - GPUs' BAR0 and doorbell BARs **assigned and valid** (`cat /sys/bus/pci/devices/*/resource`
   line 1 for each; none may be `0x0`).
 - **Firmware BAR quirk**: some platforms (our Mac Pro 2019) leave the switch
@@ -14,7 +18,9 @@
   Recover before applying ACS; restore any existing ACS state first.
   Enabled recovery requires verified boot-local readiness before ACS and
   managed VM startup.
-- Kernel: stock distro/PVE kernels are fine — **no custom kernel needed**.
+- No project-specific host kernel patch is required by the design. Record
+  the exact host and guest kernels and drivers; physical compatibility is
+  not implied by an unmodified kernel. See [../COMPATIBILITY.md](../COMPATIBILITY.md).
 
 ## Generate your config
 
@@ -33,7 +39,9 @@ effective QEMU command before startup.
 - `-device x3130-upstream` + `xio3130-downstream` ×N + `vfio-pci,bus=dspN` —
   the virtual switch (theory: docs/10; check explicit chassis collisions with
   the maintenance-only effective-command check in [32-generator.md](32-generator.md))
-- `rombar=0` on each vfio device — VBIOS ROM BAR is noise for compute
+- `rombar=0` on each vfio device — the reviewed compute-only deployment
+  disables the guest expansion ROM BAR; other devices or display workloads
+  may require different handling.
 - `-debugcon file:/var/log/proxmox-gpu-p2p/vm-<VMID>.log -global isa-debugcon.iobase=0x402` —
   ROM decision log; the cheapest verification you will ever get.
 
@@ -54,8 +62,10 @@ intended deployment shape (physical qualification pending); native PCI mappings/
   for the reviewed version-2 manifest, independently recorded host digest
   and current-boot verification report. Require exit 0 and
   `VERIFY-IDENTITY: PASS` before peer or collective qualification.
-- For RCCL/vLLM: ROCm stack as usual; no special env beyond
-  `NCCL_P2P_DISABLE=0` (default).
+- Use the reviewed ROCm/PyTorch/RCCL stack and validate the actual runtime,
+  visibility and transport configuration. `NCCL_P2P_DISABLE=0` alone does
+  not establish P2P support. Follow [44-rccl-validation.md](44-rccl-validation.md)
+  and [46-vllm-serving.md](46-vllm-serving.md).
 
 ## What NOT to do
 - Don't hand-edit addresses from forum posts / another machine's sysfs — the
