@@ -46,27 +46,26 @@ do not blindly disable reset methods or bypass the check.
 
 ## Install on Proxmox
 
-Stop the affected VMs before replacing the hook. Back up the old hook and
-configuration. From the repository root, as root, install:
+Use the complete transactional host installer in [33-installation.md](33-installation.md).
+Do not replace companion files individually on a live host. With all VMs
+stopped and competing operations excluded, install the reviewed revision,
+retain the original configuration, and generate, build, seal and verify
+the per-VM bundle per [32-generator.md](32-generator.md).
+
+After reviewing the existing VM hook (never overwrite an unrelated hook)
+and confirming the default local storage allows snippets, register the
+installed hook on each managed VM using the supported PVE interface:
 
 ```sh
-install -d -m 0755 /var/lib/vz/snippets
-install -o root -g root -m 0755 hooks/vm-guard.py /usr/local/sbin/gpu-p2p-vm-guard.py
-install -o root -g root -m 0755 hooks/vm-guard.sh /var/lib/vz/snippets/vm-guard.sh
-install -o root -g root -m 0755 scripts/gen-vm-args.py /usr/local/sbin/gen-vm-args.py
-install -o root -g root -m 0755 scripts/compile-rom-profile.py /usr/local/sbin/compile-rom-profile.py
-install -o root -g root -m 0755 scripts/gpu-p2p-acs.py /usr/local/sbin/gpu-p2p-acs.py
-install -o root -g root -m 0755 scripts/acs-clear.sh /usr/local/sbin/acs-clear.sh
 qm set <VMID> --hookscript local:snippets/vm-guard.sh
 ```
 
-Replace <VMID> with the configured ID; repeat for every managed VM. The storage
-must allow snippets; adapt the path/volume ID to the actual snippets storage.
-The commands assume Python 3.9+ (as available on the supported PVE platform),
-and that /etc/gpu-p2p.conf is installed and reviewed, including explicit ACS
-approval per [36-acs-policy.md](36-acs-policy.md). Install all companions
-together and generate, build, seal and verify the per-VM bundle as in
-[32-generator.md](32-generator.md) before registering the hook. Do not manually invoke pre-start on a running VM.
+Replace <VMID> with the registered owner ID. Custom storage needs a
+separately reviewed manual migration. Do not manually invoke pre-start
+on a running VM. An incomplete host installation transaction is an
+independent refusal condition. Keep auto-start and HA excluded during
+installation, qualification and rollback; older/unhooked VMs are
+outside the installation interlock.
 
 ## Behavior and boundaries
 
