@@ -59,6 +59,8 @@ cp "$up/.config" "$temp/seabios/.config"
 mkdir "$temp/build-evidence"
 cp "$up/out/autoversion.h" "$temp/build-evidence/autoversion.h"
 cp "$up/out/autoconf.h" "$temp/build-evidence/autoconf.h"
+python3 "$project/scripts/audit-firmware-notices.py" "$up" \
+    --output "$temp/build-evidence/upstream-notices.json" > "$temp/build-evidence/notice-review.txt"
 git -C "$up" describe --always --tags --long --dirty > "$temp/seabios/.version"
 # The build metadata is evidence, not a promise that a later toolchain or
 # time/hostname will generate identical bytes.
@@ -77,7 +79,8 @@ git -C "$up" describe --always --tags --long --dirty > "$temp/seabios/.version"
 } > "$temp/build-evidence/build.txt"
 for path in LICENSE LICENSING.md THIRD_PARTY_NOTICES.md LICENSES \
     "$patch" patches/seabios/seabios-p2p.config scripts/compile-rom-profile.py \
-    scripts/package-rom-source.sh docs/20-build-rom.md .github/workflows/build-rom.yml; do
+    scripts/package-rom-source.sh scripts/audit-firmware-notices.py \
+    docs/20-build-rom.md .github/workflows/build-rom.yml; do
     mkdir -p "$temp/project/$(dirname "$path")"
     cp -R "$project/$path" "$temp/project/$path"
 done
@@ -114,7 +117,8 @@ for path in ./seabios/COPYING ./seabios/COPYING.LESSER \
     ./seabios/src/fw/pciinit.c ./seabios/src/fw/p2p-profile.h \
     ./seabios/src/fw/p2p-identity.h ./seabios/.config ./seabios/Makefile \
     ./project/LICENSES/GPL-2.0-only.txt ./project/LICENSING.md \
-    ./project/THIRD_PARTY_NOTICES.md ./build-evidence/build.txt; do
+    ./project/THIRD_PARTY_NOTICES.md ./build-evidence/build.txt \
+    ./build-evidence/upstream-notices.json; do
     grep -Fx "$path" "$temp/archive-list" >/dev/null
 done
 printf 'Source archive review inputs verified for %s\n' "$variant"
