@@ -74,7 +74,9 @@ unchanged or copy its addresses onto another host.
    registered per [docs/35-vm-guard.md](docs/35-vm-guard.md); install the
    reviewed set-specific ROM, seal its digest, verify the deployment bundle
    and effective VM configuration, and pre-bind GPUs with workloads stopped
-6. **Boot & verify** (guest): `scripts/verify-identity.sh <bus:addr …>` → PASS
+6. **Boot & verify** (guest): follow [docs/41-guest-identity.md](docs/41-guest-identity.md).
+   Require the reviewed version-2 manifest, independently recorded host digest,
+   current-boot report and `VERIFY-IDENTITY: PASS` before raw P2P tests.
 7. **Validate raw P2P**: follow [docs/42-raw-p2p.md](docs/42-raw-p2p.md);
    require exit 0 and complete `PEER3: PASS` for all directed pairs and
    three transfer modes. Compare bandwidth against actual hardware baselines.
