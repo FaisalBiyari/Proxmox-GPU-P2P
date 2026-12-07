@@ -1,31 +1,12 @@
 name: test-acs-policy
+# Focused diagnostic only; qualification.yml runs the complete suite.
 on:
-  push:
-    paths:
-      - 'scripts/acs-clear.sh'
-      - 'scripts/gpu-p2p-acs*.py'
-      - 'scripts/gpu-p2p-acs-clear.sh'
-      - 'systemd/gpu-p2p-acs-clear.service'
-      - 'hooks/**'
-      - 'tests/test_acs_policy.py'
-      - 'etc/gpu-p2p.conf'
-      - '.github/workflows/test-acs-policy.yml'
-  pull_request:
-    paths:
-      - 'scripts/acs-clear.sh'
-      - 'scripts/gpu-p2p-acs*.py'
-      - 'scripts/gpu-p2p-acs-clear.sh'
-      - 'systemd/gpu-p2p-acs-clear.service'
-      - 'hooks/**'
-      - 'tests/test_acs_policy.py'
-      - 'etc/gpu-p2p.conf'
-      - '.github/workflows/test-acs-policy.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   acs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
