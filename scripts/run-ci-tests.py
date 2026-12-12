@@ -21,6 +21,7 @@ MINIMUM = {
     "test_guest_identity": 30,
     "test_install_host": 28,
     "test_licensing": 6,
+    "test_public_evidence": 9,
     "test_rccl_validation": 16,
     "test_rom_evidence": 11,
     "test_rom_arithmetic": 5,
