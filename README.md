@@ -2,11 +2,16 @@
 
 **Switch-local GPU peer-to-peer inside Proxmox VMs.**
 
-The reference lab reported promising results. The current hardened revision
-has passed automated CI, but has not yet completed physical GPU qualification.
-No deployable binary release is currently approved. See [COMPATIBILITY.md](COMPATIBILITY.md)
-and [RELEASE.md](RELEASE.md). Historical benchmark numbers below are not
-results of the new harnesses.
+> **Experimental public source — not approved for production deployment.**
+> The current hardened revision has passed automated CI, but no physical GPU
+> configuration is currently qualified. The historical v1.0.0 ROM predates the
+> hardening, has unresolved source-to-binary correspondence and must not be
+> downloaded for deployment, flashed, or reused. Public visibility is not
+> release clearance. See [RELEASE.md](RELEASE.md) and [COMPATIBILITY.md](COMPATIBILITY.md).
+> Report security concerns privately using [SECURITY.md](SECURITY.md).
+
+The reference lab reported promising results. Historical benchmark numbers
+below are not results of the new harnesses.
 
 On the reference platform, redirected peer traffic and host-staged copies
 limited observed throughput. The project is designed to enable local
@@ -135,5 +140,5 @@ individual license notices. See [LICENSING.md](LICENSING.md),
 Do not distribute a ROM without its exact corresponding source and applicable
 notices. CI ROM packages are for private review only; the historical v1.0.0
 release is not cleared for public distribution. See [RELEASE.md](RELEASE.md)
-for the publication hold, historical asset cleanup, independent provenance
+for the distribution hold, historical asset cleanup, independent provenance
 verification and release gates. Physical qualification remains mandatory. No warranty — see safety doc.
