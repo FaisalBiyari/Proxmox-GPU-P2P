@@ -122,10 +122,18 @@ def encode(value):
     return (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
 
 
+def unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate installer metadata key: {key}")
+        result[key] = value
+    return result
+
+
 def load_json(path):
     raw, mode = read(path)
     require(mode == 0o600, f"private metadata required: {path}")
-    return json.loads(raw)
+    return json.loads(raw, object_pairs_hook=unique_json)
 
 
 def identity(path):
@@ -220,13 +228,13 @@ class Store:
         directory = self.state / token
         safe_dir(directory, private=True)
         m = load_json(directory / "manifest.json")
-        require(set(m) == {"id", "previous", "entries"} and m["id"] == token
+        require(isinstance(m, dict) and set(m) == {"id", "previous", "entries"} and m["id"] == token
                 and (m["previous"] is None or isinstance(m["previous"], str)
-                     and TXID.fullmatch(m["previous"]))
+                     and TXID.fullmatch(m["previous"]) and m["previous"] != token)
                 and isinstance(m["entries"], list), "invalid transaction manifest")
         names = set()
         for i, entry in enumerate(m["entries"]):
-            require(set(entry) == {"path", "before", "after", "index"}
+            require(isinstance(entry, dict) and set(entry) == {"path", "before", "after", "index"}
                     and entry["path"] in self.files and entry["path"] not in names
                     and type(entry["index"]) is int and entry["index"] == i,
                     "invalid transaction entry")
@@ -270,8 +278,9 @@ class Store:
                         f"existing untracked file {name}; review and use --adopt-existing to back it up")
             raw = None
             if before is not None:
-                raw, _ = read(dest)
-                require(sha(raw) == before["sha256"], "file changed during snapshot")
+                raw, actual_mode = read(dest)
+                require({"sha256": sha(raw), "mode": actual_mode} == before,
+                        "file changed during snapshot")
                 write(directory / f"{i}.before", raw, 0o600)
             # Preserve existing configuration byte-for-byte and mode-for-mode.
             if name == CONF and before is not None:
@@ -322,21 +331,45 @@ class Store:
             if name == CONF and phase == "before":
                 continue
             dest = self.dest(name)
-            if identity(dest) == expected:
+            safe_dir(dest.parent)
+            observed = identity(dest)
+            require(observed in (e["before"], e["after"]),
+                    f"unexpected file drift before write: {name}; preserve pending marker")
+            if observed == expected:
                 continue
             if expected is None:
                 remove(dest)
             else:
-                raw, _ = read(directory / f"{e['index']}.{phase}")
+                raw, snapshot_mode = read(directory / f"{e['index']}.{phase}")
+                require(snapshot_mode == 0o600 and sha(raw) == expected["sha256"],
+                        f"snapshot changed before write: {name}")
                 write(dest, raw, expected["mode"])
             require(identity(dest) == expected, f"post-write verification failed: {name}")
         reload_units()
+        # A successful reload or individual write is not a transaction
+        # receipt. Recheck every intended destination, including files
+        # written earlier, and the snapshot/marker before committing head.
+        def verify_final():
+            for e in m["entries"]:
+                if e["path"] == CONF and phase == "before":
+                    continue
+                dest = self.dest(e["path"])
+                safe_dir(dest.parent)
+                require(identity(dest) == e[phase],
+                        f"final transaction verification failed: {e['path']}")
+            _, actual = self.tx(token)
+            require(actual == m and load_json(self.pending) == marker,
+                    "transaction metadata changed; preserve pending marker")
+
+        verify_final()
         new = token if phase == "after" else m["previous"]
         if new is None:
             if exists(self.current):
                 remove(self.current)
         else:
             write(self.current, encode({"id": new}), 0o600)
+        require(self.token() == new, "transaction head verification failed")
+        verify_final()
         remove(self.pending)
         return new
 
