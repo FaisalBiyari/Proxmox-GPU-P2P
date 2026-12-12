@@ -306,6 +306,25 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(g.Refuse,"chassis collision"):
             g.verify_vm("1003",argv,guard,self.meta,runner=runner,effective=True)
 
+    def test_effective_command_rejects_alias_and_json_duplicates(self):
+        argv=shlex.split(self.files()["qemu-args.txt"])
+        config="bios: seabios\nmachine: q35\nmemory: 4096\nargs: "+shlex.join(argv)+"\n"
+        # All are valid alternate option/device syntaxes or redundant globals.
+        # A set-only GPU ownership check would miss a duplicate identical BDF.
+        extras = [
+            ["--bios", "/tmp/other.bin"],
+            ["--device", "vfio-pci,host="+A],
+            ["-device", "driver=vfio-pci,host="+A],
+            ["-device", json.dumps({"driver":"vfio-pci","host":A})],
+            ["--global", "q35-pcihost.pci-hole64-size=0x1"],
+            ["--device", "pci-bridge,id=other,chassis_nr=41"],
+        ]
+        for extra in extras:
+            def runner(cmd):
+                return config if cmd[1]=="config" else shlex.join(["/usr/bin/kvm",*argv,*extra])
+            with self.subTest(extra=extra), self.assertRaises((g.Refuse, guard.Refuse)):
+                g.verify_vm("1003",argv,guard,self.meta,runner=runner,effective=True)
+
     def test_effective_command_query_failure(self):
         argv=shlex.split(self.files()["qemu-args.txt"])
         config="bios: seabios\nmachine: q35\nmemory: 4096\nargs: "+shlex.join(argv)+"\n"
