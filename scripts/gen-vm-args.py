@@ -479,6 +479,8 @@ def verify_vm(vmid, expected, guard, meta=None, runner=None, effective=False):
     def values(option):
         result = []
         for i, token in enumerate(argv):
+            if token.startswith("--"):
+                token = token[1:]
             if token == option:
                 require(i+1 < len(argv), f"missing {option} argument")
                 result.append(argv[i+1])
@@ -497,7 +499,14 @@ def verify_vm(vmid, expected, guard, meta=None, runner=None, effective=False):
             "read-only hole64-start override present")
     devices = values("-device")
     want = [expected[i+1] for i, t in enumerate(expected[:-1]) if t == "-device"]
-    managed = [v for v in devices if v.split(",")[0] in
+    def device_driver(value):
+        if value.startswith("{"):
+            props = json.loads(value, object_pairs_hook=guard.unique_json)
+            require(isinstance(props, dict) and isinstance(props.get("driver"), str),
+                    "invalid effective QEMU device object")
+            return props["driver"]
+        return value.split(",")[0].removeprefix("driver=")
+    managed = [v for v in devices if device_driver(v) in
                ("x3130-upstream", "xio3130-downstream", "vfio-pci")]
     require(managed == want, "effective QEMU switch/VFIO topology differs")
     require(guard.arg_refs(argv, live=True) == guard.arg_refs(expected),
@@ -505,7 +514,7 @@ def verify_vm(vmid, expected, guard, meta=None, runner=None, effective=False):
     used = set()
     for v in devices:
         if v.startswith("{"):
-            props = json.loads(v)
+            props = json.loads(v, object_pairs_hook=guard.unique_json)
             fields = [f"{k}={value}" for k, value in props.items()]
         else:
             fields = v.split(",")[1:]
