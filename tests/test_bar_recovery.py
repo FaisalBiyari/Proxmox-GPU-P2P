@@ -98,12 +98,12 @@ class FixtureTests(unittest.TestCase):
             (d / k).write_text(v)
         if drv != "unbound":
             (d / "driver").symlink_to("/sys/bus/pci/drivers/" + drv)
+        (d / "resource").write_text("0x0 0x0 0x0\n")
         if cls != "0x060400":
             grp = self.root / ("group-" + name)
             (grp / "devices").mkdir(parents=True)
             (grp / "devices" / name).symlink_to(d)
             (d / "iommu_group").symlink_to(grp)
-            (d / "resource").write_text("0x0 0x0 0x0\n")
         return d
 
     def set_bar(self, base):
@@ -293,6 +293,74 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(r.Refuse, "recovery incomplete"):
             self.recover(operation=change)
         self.assertTrue((self.state / r.PENDING).exists())
+
+    def test_unrelated_resource_drift_blocks_readiness(self):
+        other = self.add(OTHER, self.parent, "0x020000", "unbound")
+        self.set_bar(0)
+
+        def change(*args):
+            self.operation(*args)
+            (other / "resource").write_text("0x1000 0x1fff 0x200\n")
+
+        with self.assertRaisesRegex(r.Refuse, "outside recovery subtree"):
+            self.recover(operation=change)
+        self.assertEqual(len(self.operations), 1)
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+        evidence = json.loads((self.state / r.PENDING).read_text())
+        self.assertEqual(evidence["active_target"], PORT)
+        self.assertEqual(evidence["resources_before"][OTHER]["resources"], [[0, 0, 0]])
+
+    def test_unrelated_binding_drift_blocks_readiness(self):
+        other = self.add(OTHER, self.parent, "0x020000", "unbound")
+        self.set_bar(0)
+
+        def change(*args):
+            self.operation(*args)
+            (other / "driver").symlink_to("/sys/bus/pci/drivers/fixture")
+
+        with self.assertRaisesRegex(r.Refuse, "outside recovery subtree"):
+            self.recover(operation=change)
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+
+    def test_unrelated_group_drift_blocks_readiness(self):
+        other = self.add(OTHER, self.parent, "0x020000", "unbound")
+        third = "0000:28:00.0"
+        self.add(third, self.parent, "0x020000", "unbound")
+        self.set_bar(0)
+
+        def change(*args):
+            self.operation(*args)
+            group = (other / "iommu_group").resolve()
+            (group / "devices" / third).symlink_to(self.pci / third)
+
+        with self.assertRaisesRegex(r.Refuse, "outside recovery subtree"):
+            self.recover(operation=change)
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+
+    def test_subsystem_identity_drift_blocks_readiness(self):
+        (self.gpu / "subsystem_device").write_text("0x1234")
+        self.set_bar(0)
+
+        def change(*args):
+            self.operation(*args)
+            (self.gpu / "subsystem_device").write_text("0x5678")
+
+        with self.assertRaisesRegex(r.Refuse, "inventory, identity or topology changed"):
+            self.recover(operation=change)
+        self.assertTrue((self.state / r.PENDING).exists())
+
+    def test_missing_unrelated_resource_refuses_before_remove(self):
+        other = self.add(OTHER, self.parent, "0x020000", "unbound")
+        (other / "resource").unlink()
+        self.set_bar(0)
+        with self.assertRaises(FileNotFoundError):
+            self.recover()
+        self.assertEqual(self.operations, [])
+        self.assertFalse((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
 
     def test_readiness_rejects_config_drift(self):
         self.recover()
