@@ -248,6 +248,16 @@ class EntryPointTests(unittest.TestCase):
              patch.object(a, "Topology", side_effect=AssertionError("must not access PCI")):
             with self.assertRaisesRegex(g.Refuse, "pending recovery"):
                 a.main(["--from-conf", "--check"])
+        with patch.object(a, "CONF", self.path), patch.object(a, "STATE", self.state), \
+             patch.object(a.os, "geteuid", return_value=0), \
+             patch.object(a, "load_guard", return_value=g), \
+             patch.object(a, "safe_fd", side_effect=lambda path, flags, **kw: os.open(path, flags)), \
+             patch.object(a, "locked_state", side_effect=contextlib.nullcontext), \
+             patch.object(g, "require_no_rescan_failure"), \
+             patch.object(g, "require_rescan_ready", side_effect=g.Refuse("stale readiness")), \
+             patch.object(a, "Topology", side_effect=AssertionError("must not access PCI")):
+            with self.assertRaisesRegex(g.Refuse, "stale readiness"):
+                a.main(["--from-conf", "--check"])
 
     def test_default_acs_no_hardware(self):
         self.run_acs(["--from-conf"])
