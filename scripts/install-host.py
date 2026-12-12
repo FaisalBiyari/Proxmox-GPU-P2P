@@ -219,7 +219,7 @@ class Store:
         if not exists(self.current):
             return None
         value = load_json(self.current)
-        require(set(value) == {"id"} and isinstance(value["id"], str)
+        require(isinstance(value, dict) and set(value) == {"id"} and isinstance(value["id"], str)
                 and TXID.fullmatch(value["id"]), "invalid current transaction")
         return value["id"]
 
@@ -252,7 +252,23 @@ class Store:
                         "snapshot integrity mismatch")
         require(names == set(self.files), "incomplete file inventory")
         require(all(e["after"] is not None for e in m["entries"]), "missing install snapshot")
+        for e in m["entries"]:
+            if e["path"] == CONF and e["before"] is not None:
+                require(e["after"] == e["before"], "configuration snapshot must be preserved")
+            else:
+                require(e["after"]["mode"] == self.files[e["path"]][1],
+                        f"unexpected installed mode: {e['path']}")
         return directory, m
+
+    def check_predecessor(self, m):
+        previous = m["previous"]
+        if previous is None:
+            return
+        _, prior = self.tx(previous)
+        require(prior["previous"] != m["id"], "cyclic transaction lineage")
+        expected = {e["path"]: e["after"] for e in prior["entries"] if e["path"] != CONF}
+        observed = {e["path"]: e["before"] for e in m["entries"] if e["path"] != CONF}
+        require(observed == expected, "transaction predecessor does not match before snapshots")
 
     def stage(self, sources, adopt=False):
         require(not exists(self.pending), "pending transaction; use recover")
@@ -300,6 +316,7 @@ class Store:
         require(action in ("install", "rollback"), "unknown transaction action")
         require(not exists(self.pending), "pending transaction; use recover")
         directory, m = self.tx(token)
+        self.check_predecessor(m)
         phase = "before" if action == "install" else "after"
         require(self.token() == (m["previous"] if action == "install" else token),
                 "transaction head changed")
@@ -313,12 +330,14 @@ class Store:
 
     def finish(self, token, phase, reload_units):
         directory, m = self.tx(token)
+        self.check_predecessor(m)
         marker = load_json(self.pending)
-        require(set(marker) == {"id", "action"} and marker.get("id") == token and marker.get("action") in ("install", "rollback"),
+        require(isinstance(marker, dict) and set(marker) == {"id", "action"} and marker.get("id") == token and marker.get("action") in ("install", "rollback"),
                 "invalid pending transaction")
         require(phase in ("before", "after") and (phase == "before" or marker["action"] == "install"),
                 "invalid recovery direction")
-        require(self.token() in (token, m["previous"]), "transaction head changed")
+        initial_head = self.token()
+        require(initial_head in (token, m["previous"]), "transaction head changed")
         # Preflight all files before changing any of them.
         for e in m["entries"]:
             safe_dir(self.dest(e["path"]).parent)
@@ -358,10 +377,12 @@ class Store:
                 require(identity(dest) == e[phase],
                         f"final transaction verification failed: {e['path']}")
             _, actual = self.tx(token)
+            self.check_predecessor(actual)
             require(actual == m and load_json(self.pending) == marker,
                     "transaction metadata changed; preserve pending marker")
 
         verify_final()
+        require(self.token() == initial_head, "transaction head changed during operation")
         new = token if phase == "after" else m["previous"]
         if new is None:
             if exists(self.current):
