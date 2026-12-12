@@ -103,6 +103,9 @@ static int p2p_pow2(u64 n) { return n && !(n & (n-1)); }
 """ + arithmetic + "\n" + intervals + "\n" + helpers + r"""
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
+    if (p2p_checked_align(P2P_HOLE_START, P2P_MIB) != P2P_HOLE_START ||
+        p2p_checked_sub(P2P_HOLE_START+P2P_MIB,P2P_HOLE_START) != P2P_MIB)
+        return 3;
     const char *mode=argv[1];
     struct pci_bus bus[3]={0};
     struct pci_region high_mem={0}, high_pref={0};
