@@ -15,18 +15,18 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MINIMUM = {
     "test_ci_gate": 6,
-    "test_acs_policy": 32,
-    "test_bar_recovery": 29,
-    "test_gen_vm_args": 31,
+    "test_acs_policy": 34,
+    "test_bar_recovery": 31,
+    "test_gen_vm_args": 36,
     "test_guest_identity": 30,
     "test_install_host": 18,
     "test_licensing": 6,
     "test_rccl_validation": 16,
     "test_rom_evidence": 11,
     "test_rom_profile": 7,
-    "test_safe_config": 24,
+    "test_safe_config": 28,
     "test_vllm_serve": 13,
-    "test_vm_guard": 32,
+    "test_vm_guard": 37,
 }
 ROOT_PREFIX = "test_install_host.Transactions."
 ROOT_MINIMUM = 13
