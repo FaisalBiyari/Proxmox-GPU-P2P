@@ -1,7 +1,11 @@
 # Release integrity and build provenance
 
-**Publication hold: keep this repository private until the checklist below
-is satisfied.** CI images are not deployable releases.
+**Public experimental source; distribution and deployment approval withheld.**
+The repository remains public by maintainer decision. This does not resolve
+historical exposure, licensing, provenance or hardware qualification gates.
+CI images are not deployable releases. Do not use the historical v1.0.0 ROM.
+See [public exposure remediation](docs/50-public-exposure.md) for the
+administrator procedure and current outstanding actions.
 
 ## Historical release evidence (observed 2026-12-07)
 
@@ -25,7 +29,7 @@ toolchain may differ. The discrepancy is not proof of tampering; it is a
 failure to establish exact source-to-released-binary correspondence.
 The historical ROM is host-specific and not qualified by current CI.
 
-## Mandatory historical cleanup before public visibility
+## Mandatory historical cleanup on the public repository
 
 Use a trusted administrator session with GitHub release/artifact management
 permissions. The repository automation does not delete old releases, tags
@@ -50,14 +54,18 @@ commit or replace assets under the original checksum.
    machine-specific generated profiles and binary blobs. Review the
    original tag's source and license separately. If historical material
    must remain private, consider publishing a separately reviewed
-   source-only repository rather than making all old history public.
+   source-only repository or coordinate targeted history remediation with
+   the maintainer. Previously public copies may remain accessible.
 5. Re-fetch GitHub release/assets, refs, and paginated Actions artifact
-   inventories immediately before changing visibility. Require independent
-   confirmation of the cleanup. Keep the repository private if any
-   outstanding item cannot be verified.
+   inventories after remediation. Require independent confirmation of the
+   cleanup. Record any outstanding items as unresolved public exposure;
+   do not approve distribution or deployment while they remain unresolved.
 
-The audit found the historical release and 12 unexpired artifacts at one
-point in time. Inventory is dynamic; do not use a fixed count as a gate.
+The 2026-12-13 review observed the historical release with both attached
+assets and 21 unexpired Actions artifacts (13 scheduled to expire on
+2026-12-14 UTC, eight in February–March 2027). This was a metadata review,
+not independent archive verification or proof of withdrawal. Inventory is
+dynamic; do not use a fixed count as a gate.
 
 ## Current CI evidence
 
@@ -90,8 +98,10 @@ package member, including the manifest.
 
 ## Independent verification
 
-Retrieve the artifact only from the independently identified successful
-GitHub Actions run. Check its ZIP digest against the GitHub artifact API,
+Retrieve a retained private-review artifact only from the independently
+identified successful GitHub Actions run. Current public runs deliberately
+do not upload test ROM packages; for independent evidence use a controlled
+local rebuild or isolated private review environment, not a public upload. Check its ZIP digest against the GitHub artifact API,
 not a checksum supplied by the archive itself. Inspect the ZIP member
 names before extracting into a fresh unprivileged directory; reject
 absolute/traversing paths, links, duplicates and unexpected contents.
@@ -136,6 +146,7 @@ Prefer a new, source-only release of the reviewed commit. Require:
   qualification; no generic host-derived ROM or synthetic test ROM.
 
 No workflow automatically publishes a release or changes visibility.
-A passing CI manifest is not release approval. A source-only distribution
-still requires review of the source and historical material. Do not
+A passing CI manifest is not release approval. The existing public source
+visibility does not waive review of source and historical material or
+authorize a new release. Do not
 claim cross-toolchain reproducibility or physical routing from CI.
