@@ -240,9 +240,17 @@ def hostpci_refs(value):
     return {normalize_bdf(x) for x in props["host"].split(";")}
 
 
+def unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON key {key}")
+        result[key] = value
+    return result
+
+
 def device_refs(value):
     if value.startswith("{"):
-        props = json.loads(value)
+        props = json.loads(value, object_pairs_hook=unique_json)
         require(isinstance(props, dict), "invalid QEMU device object")
         driver = props.get("driver", "")
     else:
@@ -273,6 +281,10 @@ def arg_refs(argv, live=False):
         arg = argv[i]
         i += 1
         opt, sep, value = arg.partition("=")
+        # QEMU system/vl.c lookup_opt accepts --foo as well as -foo.
+        # Normalize before recognizing every device/configuration option.
+        if opt.startswith("--"):
+            opt = opt[1:]
         if opt not in ("-device", "-readconfig", "-set", "-pcidevice"):
             continue
         if not sep:
@@ -570,10 +582,13 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
 
 
 def secure_open(path, flags, mode=0o600):
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    # Open without blocking before fstat: a FIFO in place of a config,
+    # lock or evidence file must not hang a root hook indefinitely.
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, mode)
     try:
         info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o7022,
                 f"{path}: must be a root-owned regular file, not group/world writable")
         return fd
     except BaseException:
@@ -585,6 +600,7 @@ def secure_open(path, flags, mode=0o600):
 def host_lock(path=LOCK, timeout=60):
     fd = secure_open(path, os.O_RDWR | os.O_CREAT)
     try:
+        require(not os.fstat(fd).st_mode & 0o077, "host GPU guard lock must be private")
         deadline = time.monotonic() + timeout
         while True:
             try:
