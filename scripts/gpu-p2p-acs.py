@@ -84,10 +84,11 @@ def find_acs(fd):
 
 
 def safe_fd(path, flags, private=False):
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
     try:
         s = os.fstat(fd)
-        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022,
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1
+                and not s.st_mode & 0o7022,
                 f"{path}: expected root-owned regular file, not group/world writable")
         require(not private or not s.st_mode & 0o077, f"{path}: expected private file")
         return fd
