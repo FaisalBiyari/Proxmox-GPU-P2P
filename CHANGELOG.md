@@ -2,8 +2,9 @@
 
 ## Unreleased — hardened source candidate
 
-This is not a released version and is not hardware-qualified. The
-repository remains subject to [RELEASE.md](RELEASE.md).
+This is publicly visible experimental source, not an approved release or a
+hardware-qualified deployment. The repository remains subject to
+[RELEASE.md](RELEASE.md).
 
 ### Safety and deployment
 
@@ -50,6 +51,17 @@ repository remains subject to [RELEASE.md](RELEASE.md).
 - Compatibility matrix, physical qualification runbook and private report
   template. Historical results are not evidence of current qualification.
 
+### Extended offline auditing and public exposure
+
+- Additional host-side input, ownership, ACS and recovery interlocks;
+  checked SeaBIOS arithmetic, region containment and empty-window readback;
+  installer transaction and rollback fault coverage (Stage 1, batches 1–3).
+- Public-source status and confidential security reporting guidance;
+  a read-only, digest-verified historical evidence archive helper and
+  synthetic regression tests. Administrative withdrawal of unapproved
+  assets and full-history review are still outstanding. See
+  [Stage 0](docs/50-public-exposure.md).
+
 ### Migration and outstanding gates
 
 Existing deployments require a reviewed migration of all companion
@@ -61,13 +73,13 @@ See [docs/33-installation.md](docs/33-installation.md),
 
 No physical configuration has completed the current hardware protocol.
 Historical assets and retained artifacts need private archival/cleanup,
-history and licensing review before publication. CI is not release
-authorization. No new release tag is created by this changelog.
+history and licensing review before any new release or distribution
+approval. CI and public visibility are not release authorization. No new release tag is created by this changelog.
 
-## v1.0.0 — historical private release
+## v1.0.0 — historical release (unapproved legacy binary)
 
 Earlier reference-lab implementation and benchmark observations. The
 historical ROM and source-to-binary relationship have not been qualified
 against the current release gates. See [RELEASE.md](RELEASE.md) for the
-preserved tag/asset evidence and publication hold. The tag remains
+preserved tag/asset evidence and distribution hold. The tag remains
 unchanged; do not distribute or deploy its binary as a universal ROM.
