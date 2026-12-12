@@ -423,6 +423,13 @@ def main(argv=None):
     p.add_argument("--verbose", action="store_true", help="compatibility; plans always printed")
     args = p.parse_args(argv)
     require(os.geteuid() == 0, "ACS manager requires root")
+    # Serialize the configuration snapshot with installer and recovery.
+    # The caller must still exclude external VM starts and configuration edits.
+    with locked_state():
+        return scoped_request(args)
+
+
+def scoped_request(args):
     guard = load_guard()
     with os.fdopen(safe_fd(CONF, os.O_RDONLY), "r") as f:
         data = guard.read_config(f.read())
@@ -434,45 +441,43 @@ def main(argv=None):
         require(args.from_conf and not owners and mode == "apply" and not args.discover,
                 "no configured GPU set selected; nothing to qualify or restore")
         # An empty config is inert, not permission to forget a prior mutation.
-        with locked_state():
-            guard.require_no_rescan_failure(STATE)
-            require(not Journal(STATE, guard.boot_id()).records,
-                    "empty registry with outstanding ACS journal; restore using the original config")
+        guard.require_no_rescan_failure(STATE)
+        require(not Journal(STATE, guard.boot_id()).records,
+                "empty registry with outstanding ACS journal; restore using the original config")
         print("ACS: unconfigured; no PCI changes")
         return
     if not args.discover and mode in ("apply", "check"):
         require(guard.enabled(data), "P2P_ENABLED=YES required for ACS application/check")
         require(data.get("ACS_TRUSTED_SINGLE_OWNER") == "YES",
                 "explicit acceptance of ACS isolation risk required")
-    with locked_state():
-        if not args.discover and mode in ("apply", "restore"):
-            guard.require_no_rescan_failure(STATE)
-        if not args.discover and mode == "apply":
-            guard.require_rescan_ready(data, PCI, STATE)
-        topo = Topology()
-        for gpu in set().union(*sets.values()):
-            require(gpu in topo.paths, f"configured GPU {gpu} absent")
-            path = topo.paths[gpu]
-            ids = ":".join((path / x).read_text().strip()[2:] for x in ("vendor", "device"))
-            require(pattern.fullmatch(ids), f"{gpu}: GPU ID mismatch")
-        approved = plan(topo, data, sets, owners, discover=args.discover)
-        if args.discover:
-            return
-        journal = Journal(STATE, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
-        require(all(isinstance(rec, dict) and rec.get("owner") in set(owners.values())
-                    for rec in journal.records.values()),
-                "ACS journal contains an owner absent from the registry; restore original config")
-        require({b for b, rec in journal.records.items() if rec.get("owner") in sets}
-                <= set(approved), "recorded bridge no longer approved; stop for recovery")
-        if mode in ("apply", "restore"):
-            verify_vm_claims(guard, slots, sets)
-        with contextlib.ExitStack() as stack:
-            ios = {}
-            for b in sorted(approved):
-                io = BridgeIO(topo, b, writable=mode in ("apply", "restore"))
-                stack.callback(io.close)
-                ios[b] = io
-            execute(ios, approved, journal, mode)
+    if not args.discover and mode in ("apply", "check", "restore"):
+        guard.require_no_rescan_failure(STATE)
+    if not args.discover and mode == "apply":
+        guard.require_rescan_ready(data, PCI, STATE)
+    topo = Topology()
+    for gpu in set().union(*sets.values()):
+        require(gpu in topo.paths, f"configured GPU {gpu} absent")
+        path = topo.paths[gpu]
+        ids = ":".join((path / x).read_text().strip()[2:] for x in ("vendor", "device"))
+        require(pattern.fullmatch(ids), f"{gpu}: GPU ID mismatch")
+    approved = plan(topo, data, sets, owners, discover=args.discover)
+    if args.discover:
+        return
+    journal = Journal(STATE, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    require(all(isinstance(rec, dict) and rec.get("owner") in set(owners.values())
+                for rec in journal.records.values()),
+            "ACS journal contains an owner absent from the registry; restore original config")
+    require({b for b, rec in journal.records.items() if rec.get("owner") in sets}
+            <= set(approved), "recorded bridge no longer approved; stop for recovery")
+    if mode in ("apply", "restore"):
+        verify_vm_claims(guard, slots, sets)
+    with contextlib.ExitStack() as stack:
+        ios = {}
+        for b in sorted(approved):
+            io = BridgeIO(topo, b, writable=mode in ("apply", "restore"))
+            stack.callback(io.close)
+            ios[b] = io
+        execute(ios, approved, journal, mode)
 
 
 if __name__ == "__main__":
