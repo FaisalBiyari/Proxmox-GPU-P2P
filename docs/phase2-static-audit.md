@@ -27,6 +27,43 @@ and stale-readiness checks extend this batch. CI floors retain all
 fixtures). Require the successful qualification run at the actual
 candidate SHA; an earlier run is not sufficient.
 
+The complete Batch 1 qualification subsequently passed at da302e2
+(run 49029686077; 273 Python tests and all eight jobs).
+
+## Batch 2: firmware arithmetic and recovery state
+
+The recovery inventory now includes subsystem IDs/revision where supplied by
+sysfs. Before a mutating recovery, collect all PCI resource rows, driver
+bindings/overrides and IOMMU group paths/memberships. Recheck the complete
+snapshot before each removal and all unaffected devices immediately after
+each successful re-enumeration. Advance the expected snapshot only for
+the verified subtree. Subsequent removals must preserve previously
+recovered subtrees. Compare the final snapshot again before marking ready.
+A drift or read failure blocks qualification; retain the pending marker
+and original/per-attempt evidence if mutation has begun. Do not assume that
+a parent-bus rescan is harmless to siblings or upstream bridge windows.
+Even a legitimate resource adjustment outside the reviewed subtree now
+requires offline review. A healthy no-op recovery still does not issue
+remove/rescan.
+
+The enabled SeaBIOS firmware uses checked u64 sums, subtraction and
+alignment during PCI sizing and root/high allocation, rejects non-power-
+of-two BAR sizes and chooses an aligned root I/O base within the allowed
+range. The disabled profile continues to use upstream arithmetic and
+placement. The CPU arithmetic regression compiles the actual C helpers
+extracted from the firmware patch with UBSan and tests exact boundaries,
+overflow, underflow and invalid alignment. It does not exercise full PCI
+allocator traversal or programming. Five C-helper cases and eight
+recovery cases extend the suite to 286 Python test cases (273 ordinary,
+13 root fixtures); the CI coverage floors retain them.
+
+The full enabled-profile positive mapping path remains untested. In
+particular, review empty/zero-size bridge windows, mixed ordinary and
+fixed-region placement, and end-to-end containment/readback under a
+matching emulated PCIe topology before expanding the supported scope.
+Do not interpret successful compilation, arithmetic tests or the existing
+missing-topology refusal boot as proof of that positive path.
+
 ## Migration and constraints
 
 The strengthened checks are intentionally fail-closed. Inspect actual
@@ -49,10 +86,10 @@ expected map and full recovery manifest; no inferred size is accepted.
 
 Stage 1 remains open. Next review batches should address:
 
-- Firmware sizing/allocation internals and positive-path register
-  programming, with exact upstream implementation comparisons.
-- Post-rescan resource/binding stability outside the selected subtree,
-  broader lifecycle interlocks and failure-state completeness.
+- Firmware complete-region allocation/containment, empty-window behavior
+  and positive-path register programming using matching simulated devices.
+- Recovery lifecycle interlocks, partial-write and interruption coverage;
+  physical parent-bus side effects remain unqualified.
 - Installer transaction interruption boundaries, path/ownership and
   schema integrity, including rollback under partial updates.
 - Guest PCI/KFD and kernel diagnostic consistency, including evidence
