@@ -151,9 +151,17 @@ def read_gpu(pci, bdf, db_bar, pattern):
     require(physical.name == bdf and physical.is_dir(), f"{bdf}: invalid PCI path")
     vendor, device, cls = (hexfile(d / k, n) for k, n in
                            (("vendor", 4), ("device", 4), ("class", 6)))
-    require(0 < vendor < 0xffff and 0 < device < 0xffff and cls >> 16 in (3, 0x12)
+    require(vendor == 0x1002 and 0 < device < 0xffff and cls >> 16 in (3, 0x12)
             and pattern.fullmatch(f"{vendor:04x}:{device:04x}"),
             f"{bdf}: GPU identity/class differs from configuration")
+    subvendor = hexfile(d / "subsystem_vendor", 4)
+    subdevice = hexfile(d / "subsystem_device", 4)
+    require(0 < subvendor < 0xffff and 0 <= subdevice < 0xffff,
+            f"{bdf}: invalid subsystem identity for guest manifest")
+    require(not (d / "physfn").is_symlink() and not (d / "physfn").exists()
+            and not list(d.glob("virtfn*")), f"{bdf}: SR-IOV function or active VFs")
+    if (d / "sriov_numvfs").exists():
+        require((d / "sriov_numvfs").read_text().strip() == "0", f"{bdf}: active VFs")
     bars = resources(d)
     base, length = fixed_bar(bars, 0, bdf)
     db, db_size = fixed_bar(bars, db_bar, bdf)
@@ -185,8 +193,8 @@ def read_gpu(pci, bdf, db_bar, pattern):
     require(not (d / "boot_vga").exists() or (d / "boot_vga").read_text().strip() == "0",
             f"{bdf}: boot VGA")
     return {"bdf": bdf, "path": str(physical), "vendor": vendor, "device": device,
-            "class": cls >> 8, "subsystem_vendor": hexfile(d / "subsystem_vendor", 4),
-            "subsystem_device": hexfile(d / "subsystem_device", 4),
+            "class": cls >> 8, "subsystem_vendor": subvendor,
+            "subsystem_device": subdevice,
             "bars": bars, "bar0": base, "size0": length, "host_doorbell": db,
             "db_size": db_size, "chain": chain, "group": members}
 
@@ -195,6 +203,8 @@ def inventory(data, vmid, selected, db_bar, pci, guard, assertion=None):
     owners, slots, pattern = guard.validate_config(data)
     require(VMID.fullmatch(vmid) and selected == {b for b, v in owners.items() if v == vmid},
             "selected GPUs must equal the complete registered owner set")
+    require(2 <= len(selected) <= 8 and len({b.split(".")[0] for b in selected}) == len(selected),
+            "deployment requires 2..8 GPU functions on distinct physical PCI slots")
     guard.check_separate_chains(pci, owners)
     entries = [read_gpu(pci, b, db_bar, pattern) for b in sorted(selected)]
     common = set(entries[0]["chain"]).intersection(*(set(e["chain"]) for e in entries[1:]))
