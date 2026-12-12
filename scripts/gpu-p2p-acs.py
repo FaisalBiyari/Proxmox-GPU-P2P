@@ -452,7 +452,7 @@ def scoped_request(args):
                 "explicit acceptance of ACS isolation risk required")
     if not args.discover and mode in ("apply", "check", "restore"):
         guard.require_no_rescan_failure(STATE)
-    if not args.discover and mode == "apply":
+    if not args.discover and mode in ("apply", "check"):
         guard.require_rescan_ready(data, PCI, STATE)
     topo = Topology()
     for gpu in set().union(*sets.values()):
