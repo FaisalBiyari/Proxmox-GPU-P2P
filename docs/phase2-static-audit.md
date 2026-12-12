@@ -110,8 +110,12 @@ All eight firmware helper tests passed in run 49033540749; the first
 eight new installer cases passed in run 49033454471. Superseded workflows
 may be cancelled. Require the final full CI at the actual candidate SHA
 before using the new code, and qualify the full positive firmware path
-during the next simulated-hardware stage. Physical qualification and
-historical publication blockers are unchanged.
+during the next simulated-hardware stage. The full qualification at
+241ea579787a7ff730e538fea3704319c0b20c5a passed all eight jobs in run
+49033724266: 281 ordinary and 23 root fixture tests, zero skips. Both
+ROM variants matched their same-run rebuilds; public artifact uploads
+were skipped. Physical qualification and historical distribution
+blockers are unchanged.
 
 ## Migration and constraints
 
@@ -152,5 +156,7 @@ property/fault tests, upstream compatibility and performance research,
 independent build reproducibility, licensing/history review, and
 clean-room candidate validation. Physical GPU correctness, switch
 routing, throughput, reset/recovery and boot qualification remain
-outstanding. See COMPATIBILITY.md and RELEASE.md; keep the repository
-private.
+outstanding. The maintainer has elected to keep the repository public.
+See [COMPATIBILITY.md](../COMPATIBILITY.md), [RELEASE.md](../RELEASE.md)
+and the [Stage 0 public exposure remediation](50-public-exposure.md).
+No deployable binary or qualified hardware configuration is approved.
