@@ -45,6 +45,19 @@ class ParsingTests(unittest.TestCase):
     def test_raw_json(self):
         self.assertEqual(g.arg_refs(["-device", '{"driver":"vfio-pci","host":"26:00.0"}']), {A})
 
+    def test_qemu_double_dash_aliases(self):
+        self.assertEqual(g.arg_refs(["--device", "vfio-pci,host=26:00.0"]), {A})
+        self.assertEqual(g.arg_refs(["--device", '{"driver":"vfio-pci","host":"26:00.0"}']), {A})
+        for opt in ("--readconfig", "--set", "--pcidevice"):
+            with self.subTest(opt=opt), self.assertRaises(g.Refuse):
+                g.arg_refs([opt, "/tmp/unknown"])
+
+    def test_duplicate_json_properties_refused(self):
+        for text in ('{"driver":"vfio-pci","driver":"virtio-blk","host":"26:00.0"}',
+                     '{"driver":"vfio-pci","host":"26:00.0","host":"76:00.0"}'):
+            with self.subTest(text=text), self.assertRaisesRegex(g.Refuse, "duplicate JSON"):
+                g.arg_refs(["-device", text])
+
     def test_unsupported_assignments_refuse(self):
         for value in ("hostpci0: mapping=foo,pcie=1",
                       "hostpci0: 26:00.0,mdev=foo",
@@ -165,6 +178,12 @@ class HostTests(unittest.TestCase):
         self.running("1003", A)
         self.guard("1002")
         self.assertIn([g.ACS, "--gpus", B], self.calls)
+
+    def test_conflict_hidden_by_double_dash_option(self):
+        self.views["1002"] = ["args: --device vfio-pci,host=26:00.0\n"] * 2
+        with self.assertRaises(g.Refuse):
+            self.guard()
+        self.assert_no_acs()
 
     def test_stopped_conflict_refused_before_start_race(self):
         self.set_vm("1002", A)
