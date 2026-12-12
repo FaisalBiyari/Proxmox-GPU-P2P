@@ -133,7 +133,52 @@ def identity(topo, bdf):
                 for v in values[:2]), f"{bdf}: invalid PCI identity")
     require(int(values[2], 16) == topo.classes[bdf], f"{bdf}: PCI class changed")
     require(p == (topo.pci / bdf).resolve(strict=True), f"{bdf}: PCI path changed")
-    return (str(p), *values)
+    # Also compare subsystem identity and revision, where provided by sysfs.
+    extra = tuple(optional_text(p / k) for k in ("subsystem_vendor", "subsystem_device", "revision"))
+    return (str(p), *values, *extra)
+
+
+def optional_text(path):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def resource_rows(path):
+    rows = []
+    for line in (path / "resource").read_text().splitlines():
+        fields = line.split()
+        require(len(fields) == 3, f"{path.name}: malformed PCI resource")
+        row = tuple(int(x, 16) for x in fields)
+        require(all(0 <= x < 2**64 for x in row), f"{path.name}: invalid PCI resource value")
+        rows.append(row)
+    require(bool(rows), f"{path.name}: empty PCI resource inventory")
+    return rows
+
+
+def resource_snapshot(topo):
+    """Read every device's resources and binding, including upstream bridges."""
+    records = {}
+    for bdf, p in sorted(topo.paths.items()):
+        link = p / "iommu_group"
+        group = None
+        if link.exists() or link.is_symlink():
+            actual = link.resolve(strict=True)
+            members = sorted(x.name for x in (actual / "devices").iterdir())
+            require(bdf in members and all(BDF.fullmatch(x) and x in topo.paths for x in members),
+                    f"{bdf}: invalid IOMMU membership")
+            group = [str(actual), members]
+        records[bdf] = {"resources": resource_rows(p), "driver": driver(p),
+                        "driver_override": optional_text(p / "driver_override"),
+                        "group": group}
+    return records
+
+
+def require_snapshot_unchanged(after, before, excluded=()):
+    changed = sorted(k for k in (set(before) | set(after)) - set(excluded)
+                     if before.get(k) != after.get(k))
+    require(not changed, f"PCI resource/binding/group changed outside recovery subtree: {changed}")
 
 
 def inventory(topo):
@@ -334,8 +379,15 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
         idle()
         journal = acs.Journal(state, boot)
         require(not journal.records, "restore existing ACS journal before PCI removal")
-        atomic_json(state / PENDING, {"boot_id": boot, "targets": [p[0][1] for p in plans],
-                                     "before": before})
+        # Snapshot all resources before the first PCI write. The expected
+        # state advances only for a successfully verified removal subtree;
+        # earlier targets remain protected during later attempts.
+        topo = factory()
+        require(inventory(topo) == before, "PCI inventory changed before recovery")
+        expected_state = resource_snapshot(topo)
+        evidence = {"boot_id": boot, "targets": [p[0][1] for p in plans],
+                    "before": before, "resources_before": expected_state}
+        atomic_json(state / PENDING, evidence)
         # A stale ready record cannot override a pending marker.
         try:
             for job, missing, rescan in plans:
@@ -346,12 +398,21 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
                 require(inventory(topo) == before, "PCI inventory changed before removal")
                 now, current_rescan = inspect(topo, job, pattern, bus_root)
                 require(now == missing and current_rescan == rescan, "rescan plan changed")
+                require_snapshot_unchanged(resource_snapshot(topo), expected_state)
+                # Retain the per-attempt baseline even if the operation is
+                # interrupted. Never discard the initial evidence.
+                atomic_json(state / PENDING, {**evidence, "active_target": job[1],
+                                              "expected_before_attempt": expected_state})
                 operation(acs, topo, job[1], rescan)
-                verify(factory, job, pattern, before, bus_root)
+                verified = verify(factory, job, pattern, before, bus_root)
+                observed = resource_snapshot(verified)
+                require_snapshot_unchanged(observed, expected_state, job[2])
+                expected_state = observed
             topo = factory()
             require(inventory(topo) == before, "PCI inventory changed during recovery")
             for job, _, _ in plans:
                 inspect(topo, job, pattern, bus_root, after=True)
+            require_snapshot_unchanged(resource_snapshot(topo), expected_state)
             atomic_json(state / READY, {"boot_id": boot, "config": guard.rescan_fingerprint(data)})
             (state / PENDING).unlink()
             sync_dir(state)
