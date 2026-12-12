@@ -362,6 +362,83 @@ class FixtureTests(unittest.TestCase):
         self.assertFalse((self.state / r.PENDING).exists())
         self.assertFalse((self.state / r.READY).exists())
 
+    def second_target(self):
+        port = "0000:1d:01.0"
+        gpu = "0000:28:00.0"
+        bridge = self.add(port, self.parent, "0x060400", "pcieport", "0x10b5", "0x8780")
+        device = self.add(gpu, bridge, "0x030000", "vfio-pci")
+        (device / "resource").write_text(f"0x0 {SIZE-1:#x} 0x102200\n")
+        data = {**DATA, "GPUS": f"{GPU} {gpu}", "P2P_VMIDS": "1003 1004",
+                "OWNER_1004": "SET_B", "SET_B": gpu,
+                "BAR_RESCAN_PORT_SET_B": port, "BAR_RESCAN_DEVICES_SET_B": f"{port} {gpu}",
+                "BAR_RESCAN_EXPECTED_SET_B": f"{gpu}={BASE+SIZE:#x}"}
+        jobs = r.targets(data, {GPU: "1003", gpu: "1004"})
+        self.set_bar(0)
+        return port, device, data, jobs
+
+    def recover_two(self, jobs, data, operation):
+        with patch.object(g, "boot_id", return_value=BOOT), \
+             patch.object(g, "rescan_directory", side_effect=lambda path: path.is_dir()), \
+             patch.object(a, "safe_fd", side_effect=lambda path, flags, **kw: os.open(path, flags)):
+            r.recover(self.topology, jobs, self.pattern, a, data, g,
+                      state=self.state, bus_root=self.bus, idle=self.idle,
+                      operation=operation,
+                      verify=lambda f, j, p, b, root: r.verify_after(f, j, p, b, root, timeout=0))
+
+    def test_two_recoveries_advance_expected_state_only_after_verification(self):
+        port, device, data, jobs = self.second_target()
+
+        def operation(acs, topo, target, bus):
+            self.operations.append((target, bus))
+            if target == PORT:
+                self.set_bar(BASE)
+            else:
+                self.assertEqual(target, port)
+                (device / "resource").write_text(
+                    f"{BASE+SIZE:#x} {BASE+2*SIZE-1:#x} 0x102200\n")
+
+        self.recover_two(jobs, data, operation)
+        self.assertEqual([target for target, _ in self.operations], [PORT, port])
+        self.assertFalse((self.state / r.PENDING).exists())
+        self.fake_ready_check(data)
+
+    def test_second_recovery_cannot_change_already_verified_first_target(self):
+        port, device, data, jobs = self.second_target()
+
+        def operation(acs, topo, target, bus):
+            self.operations.append((target, bus))
+            if target == PORT:
+                self.set_bar(BASE)
+            else:
+                (device / "resource").write_text(
+                    f"{BASE+SIZE:#x} {BASE+2*SIZE-1:#x} 0x102200\n")
+                # The first GPU's BAR0 is still correct, but an unrelated
+                # binding override has changed during the second recovery.
+                (self.gpu / "driver_override").write_text("changed")
+
+        with self.assertRaisesRegex(r.Refuse, "outside recovery subtree"):
+            self.recover_two(jobs, data, operation)
+        self.assertEqual([target for target, _ in self.operations], [PORT, port])
+        self.assertFalse((self.state / r.READY).exists())
+        evidence = json.loads((self.state / r.PENDING).read_text())
+        self.assertEqual(evidence["active_target"], port)
+        self.assertEqual(evidence["expected_before_attempt"][GPU]["resources"][0][0], BASE)
+
+    def test_drift_between_snapshot_and_write_refuses_before_remove(self):
+        other = self.add(OTHER, self.parent, "0x020000", "unbound")
+        self.set_bar(0)
+
+        def idle():
+            self.idle()
+            if self.idles == 2:
+                (other / "resource").write_text("0x1000 0x1fff 0x200\n")
+
+        with self.assertRaisesRegex(r.Refuse, "outside recovery subtree"):
+            self.recover(idle=idle)
+        self.assertEqual(self.operations, [])
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+
     def test_readiness_rejects_config_drift(self):
         self.recover()
         with self.assertRaises(g.Refuse):
