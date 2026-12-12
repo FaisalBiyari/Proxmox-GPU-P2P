@@ -30,7 +30,16 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      int is64;
      enum pci_region_type type;
      struct hlist_node node;
-@@ -78,6 +83,55 @@
+@@ -71,6 +76,8 @@
+     /* pci region assignments */
+     u64 base;
+     struct hlist_head list;
++    u64 p2p_limit; // Exclusive parent window bound for enabled preflight.
++    int p2p_claimed;
+ };
+ 
+ struct pci_bus {
+@@ -78,6 +85,55 @@
      struct pci_device *bus_dev;
  };
  
@@ -86,7 +95,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
  static u32 pci_bar(struct pci_device *pci, int region_num)
  {
      if (region_num != PCI_ROM_SLOT) {
-@@ -749,7 +803,11 @@
+@@ -749,7 +805,11 @@
      u64 sum = 0;
      struct pci_region_entry *entry;
      hlist_for_each_entry(entry, &r->list, node) {
@@ -98,7 +107,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      }
      return sum;
  }
-@@ -892,12 +950,17 @@
+@@ -892,12 +952,17 @@
              if (size == 0)
                  continue;
  
@@ -116,16 +125,20 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
  
              if (is64)
                  i++;
-@@ -982,10 +1045,18 @@
+@@ -981,11 +1046,20 @@
+                 dprintf(1, "PCI: QEMU resource reserve cap: "
                          "size %08llx type %s\n",
                          size, region_type_name[type]);
-                 if (type != PCI_REGION_TYPE_IO) {
+-                if (type != PCI_REGION_TYPE_IO) {
 +#if P2P_PROFILE_ENABLED
-+                    size = p2p_checked_align(size, align);
++                // I/O reservations also need representable bridge granularity
++                // and aligned packing for the next entry.
++                size = p2p_checked_align(size, align);
 +#else
++                if (type != PCI_REGION_TYPE_IO)
                      size = ALIGN(size, align);
+-                }
 +#endif
-                 }
              } else {
 +#if P2P_PROFILE_ENABLED
 +                size = p2p_checked_align(sum, align);
@@ -135,7 +148,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
              }
              // entry->bar is -1 if the entry represents a bridge region
              struct pci_region_entry *entry = pci_region_create_entry(
-@@ -1021,6 +1092,20 @@
+@@ -1021,6 +1095,20 @@
       */
      struct pci_region *r_io = &bus->r[PCI_REGION_TYPE_IO];
      u64 sum = pci_region_sum(r_io);
@@ -156,7 +169,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      if (sum < 0x4000) {
          /* traditional region is big enougth, use it */
          r_io->base = 0xc000;
-@@ -1031,6 +1116,7 @@
+@@ -1031,6 +1119,7 @@
          /* not enouth io address space -> error out */
          return -1;
      }
@@ -164,7 +177,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      dprintf(1, "PCI: IO: %4llx - %4llx\n", r_io->base, r_io->base + sum - 1);
      return 0;
  }
-@@ -1047,10 +1133,20 @@
+@@ -1047,10 +1136,20 @@
      }
      u64 sum = pci_region_sum(r_end);
      u64 align = pci_region_align(r_end);
@@ -185,7 +198,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
  
      if ((r_start->base < pcimem_start) ||
           (r_start->base > pcimem_end))
-@@ -1063,6 +1159,8 @@
+@@ -1063,6 +1162,8 @@
  #define PCI_MEMORY_SHIFT        16
  #define PCI_PREF_MEMORY_SHIFT   16
  
@@ -194,12 +207,20 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
  static void
  pci_region_map_one_entry(struct pci_region_entry *entry, u64 addr)
  {
-@@ -1101,12 +1199,16 @@
+@@ -1101,12 +1202,24 @@
      struct hlist_node *n;
      struct pci_region_entry *entry;
      hlist_for_each_entry_safe(entry, n, &r->list, node) {
 -        u64 addr = r->base;
 -        r->base += entry->size;
++#if P2P_PROFILE_ENABLED
++        if (!entry->size) {
++            p2p_disable_window(entry);
++            hlist_del(&entry->node);
++            free(entry);
++            continue;
++        }
++#endif
 +        u64 addr = entry->fixed_addr;
 +        if (!addr) {
 +            addr = r->base;
@@ -213,7 +234,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
          hlist_del(&entry->node);
          free(entry);
      }
-@@ -1114,6 +1216,12 @@
+@@ -1114,6 +1227,12 @@
  
  static void pci_bios_map_devices(struct pci_bus *busses)
  {
@@ -226,7 +247,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
      if (pci_bios_init_root_regions_io(busses))
          panic("PCI: out of I/O address space\n");
  
-@@ -1214,6 +1322,9 @@
+@@ -1214,6 +1333,9 @@
  
      dprintf(1, "=== PCI bus & bridge init ===\n");
      if (pci_probe_host() != 0) {
@@ -236,7 +257,7 @@ diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
          return;
      }
      pci_bios_init_bus();
-@@ -1227,12 +1338,19 @@
+@@ -1227,12 +1349,19 @@
      dprintf(1, "=== PCI new allocation pass #1 ===\n");
      struct pci_bus *busses = malloc_tmp(sizeof(*busses) * (MaxPCIBus + 1));
      if (!busses) {
@@ -261,7 +282,7 @@ diff --git a/src/fw/p2p-identity.h b/src/fw/p2p-identity.h
 new file mode 100644
 --- /dev/null
 +++ b/src/fw/p2p-identity.h
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,393 @@
 +/* SPDX-License-Identifier: LGPL-3.0-only
 + * Copyright (c) 2026 Faisal Biyari
 + * PCI identity allocation for SeaBIOS; retain upstream license notices.
@@ -437,6 +458,10 @@ new file mode 100644
 +    hlist_for_each_entry(e, &r->list, node) {
 +        if (e->fixed_addr)
 +            continue;
++        if (!e->size) {
++            p2p_require(e->bar == -1, "empty endpoint resource");
++            continue;
++        }
 +        p2p_require(e->is64 && (e->bar >= 0 || e->type == PCI_REGION_TYPE_PREFMEM),
 +                    "unsupported high root resource");
 +        cursor = p2p_checked_align(cursor, e->align);
@@ -446,6 +471,132 @@ new file mode 100644
 +        cursor = p2p_checked_add(cursor, e->size);
 +    }
 +    return cursor;
++}
++
++/* Validate the complete allocation before programming resource registers.
++ * Each region is either packed (ordinary) or pinned (high). Empty bridge
++ * entries consume no address space and receive explicit disabled windows.
++ * Bus numbering must increase downwards; propagate bounds iteratively,
++ * not recursively on the firmware stack. */
++static void
++p2p_check_region(struct pci_bus *busses, struct pci_region *r,
++                 u64 lo, u64 hi, int type, int parent_bus)
++{
++    struct pci_region_entry *e, *other;
++    u64 cursor = r->base;
++    int packed = 0, pinned = 0;
++    hlist_for_each_entry(e, &r->list, node) {
++        p2p_require(e->type == type, "resource type/list mismatch");
++        p2p_require(e->bar >= 0 || e->bar == -1, "invalid resource entry");
++        u64 addr = 0, end = 0;
++        if (e->size) {
++            if (e->fixed_addr) {
++                pinned = 1;
++                addr = e->fixed_addr;
++            } else {
++                packed = 1;
++                addr = cursor;
++                cursor = p2p_checked_add(cursor, e->size);
++            }
++            p2p_require(!(packed && pinned), "mixed fixed and packed resources");
++            u64 align = e->align;
++            if (e->bar == -1) {
++                u64 granule = type == PCI_REGION_TYPE_IO ? 0x1000 : P2P_MIB;
++                p2p_require(!(e->size & (granule - 1)), "unrepresentable bridge size");
++                if (e->fixed_addr)
++                    align = granule;
++            }
++            p2p_require(p2p_pow2(align) && !(addr & (align - 1))
++                        && p2p_contains(lo, hi, addr, e->size),
++                        "PCI resource alignment or parent containment failed");
++            end = p2p_checked_add(addr, e->size);
++            if (type == PCI_REGION_TYPE_IO)
++                p2p_require(end <= 0x10000, "I/O resource outside 16-bit range");
++            if (!e->is64)
++                p2p_require(end <= P2P_4G, "32-bit resource above 4GiB");
++            if (e->fixed_addr) {
++                hlist_for_each_entry(other, &r->list, node) {
++                    if (other == e)
++                        break;
++                    if (other->size && other->fixed_addr)
++                        p2p_require(!p2p_overlap(addr, e->size, other->fixed_addr,
++                                                other->size), "overlapping fixed resources");
++                }
++            }
++        } else {
++            p2p_require(e->bar == -1 && !e->fixed_addr, "invalid empty resource");
++        }
++        if (e->bar == -1) {
++            int sec = e->dev->secondary_bus;
++            p2p_require(sec > parent_bus && sec <= MaxPCIBus
++                        && busses[sec].bus_dev == e->dev,
++                        "invalid child bus for resource");
++            struct pci_region *child = &busses[sec].r[type];
++            p2p_require(!child->p2p_claimed, "duplicate parent window");
++            child->p2p_claimed = 1;
++            child->base = addr;
++            child->p2p_limit = end;
++        }
++    }
++}
++
++static void
++p2p_check_all_regions(struct pci_bus *busses, struct pci_region *r64_mem,
++                      struct pci_region *r64_pref)
++{
++    int bus, type;
++    for (type = 0; type < PCI_REGION_TYPE_COUNT; type++) {
++        struct pci_region *r = &busses[0].r[type];
++        u64 lo = type == PCI_REGION_TYPE_IO ? r->base : pcimem_start;
++        u64 hi = type == PCI_REGION_TYPE_IO
++            ? (r->base >= 0xc000 ? 0x10000 : pci_io_low_end) : pcimem_end;
++        p2p_check_region(busses, r, lo, hi, type, 0);
++    }
++    u64 end = P2P_HOLE_START + P2P_HOLE_SIZE;
++    p2p_check_region(busses, r64_mem, P2P_HOLE_START, end, PCI_REGION_TYPE_MEM, 0);
++    p2p_check_region(busses, r64_pref, P2P_HOLE_START, end, PCI_REGION_TYPE_PREFMEM, 0);
++    for (bus = 1; bus <= MaxPCIBus; bus++)
++        for (type = 0; type < PCI_REGION_TYPE_COUNT; type++) {
++            struct pci_region *r = &busses[bus].r[type];
++            p2p_check_region(busses, r, r->base, r->p2p_limit, type, bus);
++        }
++}
++
++/* Explicitly disable empty bridge apertures. In particular, never compute
++ * a limit of addr - 1 with addr == 0, which can open a huge window. */
++static void
++p2p_disable_window(struct pci_region_entry *e)
++{
++    p2p_require(e->bar == -1 && !e->size, "invalid empty bridge window");
++    u16 bdf = e->dev->bdf;
++    if (e->type == PCI_REGION_TYPE_IO) {
++        pci_config_writeb(bdf, PCI_IO_BASE, 0xf0);
++        pci_config_writeb(bdf, PCI_IO_LIMIT, 0);
++        pci_config_writew(bdf, PCI_IO_BASE_UPPER16, 0);
++        pci_config_writew(bdf, PCI_IO_LIMIT_UPPER16, 0);
++        p2p_require((pci_config_readb(bdf, PCI_IO_BASE) & 0xf0)
++                    > (pci_config_readb(bdf, PCI_IO_LIMIT) & 0xf0)
++                    && !pci_config_readw(bdf, PCI_IO_BASE_UPPER16)
++                    && !pci_config_readw(bdf, PCI_IO_LIMIT_UPPER16),
++                    "empty I/O window did not disable");
++    } else if (e->type == PCI_REGION_TYPE_MEM) {
++        pci_config_writew(bdf, PCI_MEMORY_BASE, 0xfff0);
++        pci_config_writew(bdf, PCI_MEMORY_LIMIT, 0);
++        p2p_require((pci_config_readw(bdf, PCI_MEMORY_BASE) & 0xfff0)
++                    > (pci_config_readw(bdf, PCI_MEMORY_LIMIT) & 0xfff0),
++                    "empty memory window did not disable");
++    } else {
++        p2p_require(e->type == PCI_REGION_TYPE_PREFMEM, "invalid empty window type");
++        pci_config_writew(bdf, PCI_PREF_MEMORY_BASE, 0xfff0);
++        pci_config_writew(bdf, PCI_PREF_MEMORY_LIMIT, 0);
++        pci_config_writel(bdf, PCI_PREF_BASE_UPPER32, 0);
++        pci_config_writel(bdf, PCI_PREF_LIMIT_UPPER32, 0);
++        p2p_require((pci_config_readw(bdf, PCI_PREF_MEMORY_BASE) & 0xfff0)
++                    > (pci_config_readw(bdf, PCI_PREF_MEMORY_LIMIT) & 0xfff0)
++                    && !pci_config_readl(bdf, PCI_PREF_BASE_UPPER32)
++                    && !pci_config_readl(bdf, PCI_PREF_LIMIT_UPPER32),
++                    "empty prefetch window did not disable");
++    }
 +}
 +
 +static void
@@ -503,6 +654,7 @@ new file mode 100644
 +    u64 limit = P2P_HOLE_START + P2P_HOLE_SIZE;
 +    cursor = p2p_plan_other_high(&r64_mem, cursor, limit);
 +    p2p_plan_other_high(&r64_pref, cursor, limit);
++    p2p_check_all_regions(busses, &r64_mem, &r64_pref);
 +    pcimem64_start = P2P_HOLE_START;
 +    pcimem64_end = limit; /* ACPI root aperture includes all planned high MMIO */
 +    dprintf(1, "PCI: P2P validated profile, aperture=%016llx-%016llx\n",
