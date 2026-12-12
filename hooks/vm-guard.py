@@ -385,8 +385,14 @@ def check_device(pci, address, gpu_pattern=None):
         require(gpu_pattern.fullmatch(vendor[2:] + ":" + device[2:]),
                 f"{address}: PCI identity does not match GPU_REGEX")
         lo, hi, flags = map(lambda s: int(s, 16), (d / "resource").read_text().splitlines()[0].split())
-        require(lo > 0 and hi >= lo and flags & 0x200 and not flags & 0x30000000,
+        require(lo > 0 and lo <= hi < 2**64 and 0 <= flags < 2**64
+                and flags & 0x1f00 == 0x200 and flags & 0x102000 == 0x102000
+                and not flags & 0x30000000,
                 f"{address}: BAR0 is not assigned as enabled memory")
+    require(optional_text(d / "boot_vga") in (None, "0"), f"{address}: boot VGA device")
+    require(not (d / "physfn").exists() and not (d / "physfn").is_symlink()
+            and not list(d.glob("virtfn*")), f"{address}: SR-IOV function or active VFs")
+    require(optional_text(d / "sriov_numvfs") in (None, "0"), f"{address}: active VFs")
     methods = optional_text(d / "reset_method")
     legacy = optional_text(d / "reset_available")
     require(not methods and not legacy,
@@ -515,7 +521,8 @@ def require_rescan_ready(data, pci=PCI, state=RESCAN_STATE):
             start = int(base, 16)
             lo, hi, flags = (int(x, 16) for x in (pci / address / "resource").read_text().splitlines()[0].split())
             require(start > 0 and start % length == 0 and lo == start and
-                    hi == lo + length - 1 and hi < 2**64 and flags & 0x200 and
+                    hi == lo + length - 1 and hi < 2**64 and 0 <= flags < 2**64 and
+                    flags & 0x1f00 == 0x200 and flags & 0x102000 == 0x102000 and
                     not flags & 0x30000000,
                     f"{address}: current BAR0 no longer matches approved identity map")
         require(expected == gpu_list(data.get(key.removeprefix("BAR_RESCAN_EXPECTED_"), "")),
