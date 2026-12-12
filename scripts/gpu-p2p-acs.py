@@ -130,7 +130,28 @@ class Topology:
         require(not foreign, f"{bdf}: unrelated descendants: {', '.join(sorted(foreign))}")
         return endpoints
 
-    def endpoint(self, bdf, slots, chains):
+    def endpoint_kind(self, bdf, gpus):
+        """Reject unrelated multifunction endpoints and unsupported partitions."""
+        p = self.paths[bdf]
+        vendor = (p / "vendor").read_text().strip().lower()
+        require(vendor == "0x1002", f"{bdf}: only AMD GPU functions are supported")
+        if bdf in gpus:
+            require(self.classes[bdf] >> 16 in (0x03, 0x12),
+                    f"{bdf}: registered function is not a GPU/accelerator")
+        else:
+            require(any(slot(bdf) == slot(g) for g in gpus)
+                    and self.classes[bdf] >> 8 == 0x0403,
+                    f"{bdf}: unexpected non-GPU function in affected slot/group")
+        require(not (p / "boot_vga").exists() or (p / "boot_vga").read_text().strip() == "0",
+                f"{bdf}: boot VGA device")
+        require(not (p / "physfn").exists() and not (p / "physfn").is_symlink()
+                and not list(p.glob("virtfn*")), f"{bdf}: SR-IOV function or active VFs")
+        if (p / "sriov_numvfs").exists():
+            require((p / "sriov_numvfs").read_text().strip() == "0", f"{bdf}: active VFs")
+
+    def endpoint(self, bdf, gpus, chains):
+        slots = {slot(g) for g in gpus}
+        self.endpoint_kind(bdf, gpus)
         p = self.paths[bdf]
         try:
             driver = Path(os.readlink(p / "driver")).name
@@ -147,6 +168,7 @@ class Topology:
                 self.dedicated(m, slots)
             else:
                 require(slot(m) in slots, f"{bdf}: unrelated group member {m}")
+                self.endpoint_kind(m, gpus)
 
     def identity(self, bdf):
         p = self.paths[bdf]
@@ -230,11 +252,11 @@ def plan(topo, data, sets, owners, discover=False):
         require(allow <= chains, f"{name}: approved bridge outside GPU chains")
         for b in sorted(allow):
             for x in sorted(topo.dedicated(b, slots)):
-                topo.endpoint(x, slots, chains)
+                topo.endpoint(x, gpus, chains)
             result[b] = vm
         for g in sorted(gpus):
             require(topo.chain(g) & allow, f"{g}: no approved upstream bridge")
-            topo.endpoint(g, slots, chains)
+            topo.endpoint(g, gpus, chains)
     return result
 
 
