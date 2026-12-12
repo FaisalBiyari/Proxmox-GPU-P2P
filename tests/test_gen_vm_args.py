@@ -208,6 +208,39 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(g.Refuse):
             self.read()
 
+    def test_broad_regex_cannot_admit_non_amd_gpu(self):
+        (self.devices[A]/"vendor").write_text("0x10de")
+        with self.assertRaisesRegex(g.Refuse, "identity/class"):
+            self.read(data={**DATA, "GPU_REGEX": ".*"})
+
+    def test_invalid_subsystem_cannot_generate_unverifiable_manifest(self):
+        for name, value in (("subsystem_vendor","0x0000"),
+                            ("subsystem_vendor","0xffff"),
+                            ("subsystem_device","0xffff")):
+            with self.subTest(name=name, value=value):
+                path = self.devices[A]/name
+                before = path.read_text()
+                path.write_text(value)
+                with self.assertRaisesRegex(g.Refuse, "subsystem identity"):
+                    self.read()
+                path.write_text(before)
+
+    def test_partitioned_device_refused(self):
+        for name, value in (("physfn", ""), ("sriov_numvfs","1"), ("virtfn0","")):
+            with self.subTest(name=name):
+                path = self.devices[A]/name
+                path.write_text(value)
+                with self.assertRaises(g.Refuse):
+                    self.read()
+                path.unlink()
+
+    def test_deployment_requires_distinct_slots_and_supported_count(self):
+        for selected in ({A}, {A, "0000:26:00.1"}):
+            text = " ".join(sorted(selected))
+            data = {**DATA, "GPUS": text, "SET_A": text}
+            with self.subTest(selected=selected), self.assertRaisesRegex(g.Refuse, "distinct physical PCI slots"):
+                self.read(data=data, selected=selected)
+
     def test_wrong_driver(self):
         d=self.devices[A]/"driver"
         d.unlink()
