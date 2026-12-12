@@ -147,6 +147,26 @@ class TopologyTests(unittest.TestCase):
         with self.assertRaises(a.Refuse):
             self.plan()
 
+    def test_same_slot_audio_allowed_but_foreign_function_refused(self):
+        sibling = self.add("0000:26:00.1", self.phys / BRIDGE, "0x040300", vfio=True)
+        self.assertEqual(self.plan(), {BRIDGE: "1003"})
+        (sibling / "class").write_text("0x020000")
+        with self.assertRaisesRegex(a.Refuse, "unexpected non-GPU"):
+            self.plan()
+        (sibling / "class").write_text("0x040300")
+        (sibling / "vendor").write_text("0x8086")
+        with self.assertRaisesRegex(a.Refuse, "only AMD"):
+            self.plan()
+
+    def test_unsupported_partition_and_boot_vga_refused(self):
+        for name, value in (("boot_vga","1"), ("sriov_numvfs","1"), ("physfn", "")):
+            with self.subTest(name=name):
+                path = self.pci / GPU / name
+                path.write_text(value)
+                with self.assertRaises(a.Refuse):
+                    self.plan()
+                path.unlink()
+
     def test_foreign_group_member(self):
         group = (self.pci / GPU / "iommu_group").resolve()
         (group / "devices" / OTHER).symlink_to(self.pci / OTHER)
