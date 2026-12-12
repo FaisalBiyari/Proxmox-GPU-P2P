@@ -106,12 +106,13 @@ def bar_state(path, expected, size):
     require(len(fields) == 3, f"{path.name}: malformed BAR0 resource")
     lo, hi, flags = (int(x, 16) for x in fields)
     require(0 <= lo <= hi < 2**64 and 0 <= flags < 2**64, f"{path.name}: invalid BAR0")
+    pref64 = flags & 0x1f00 == 0x200 and flags & 0x102000 == 0x102000
     if lo == 0:
         require((hi == 0 and flags == 0) or
-                (flags & 0x200 and hi in (0, size - 1)),
+                (pref64 and hi in (0, size - 1)),
                 f"{path.name}: unexpected unassigned BAR0 size/type")
         return False
-    require(flags & 0x200 and not flags & 0x30000000,
+    require(pref64 and not flags & 0x30000000,
             f"{path.name}: BAR0 not enabled memory")
     require(lo == expected and hi - lo + 1 == size,
             f"{path.name}: BAR0 differs from expected ROM map/size; regenerate or review offline")
@@ -173,7 +174,8 @@ def inspect(topo, target, pattern, bus_root=BUS, after=False):
                         f"{b}: bridge IOMMU group extends outside manifest")
             continue
         if b in mapping:
-            require(pattern.fullmatch(ident[1][2:] + ":" + ident[2][2:]), f"{b}: GPU ID mismatch")
+            require(ident[1].lower() == "0x1002" and pattern.fullmatch(ident[1][2:] + ":" + ident[2][2:]),
+                    f"{b}: AMD GPU ID mismatch")
             require(topo.classes[b] >> 16 in (0x03, 0x12), f"{b}: not a GPU/display/accelerator class")
         else:
             gpu = next(g for g in mapping if slot(g) == slot(b))
@@ -184,7 +186,8 @@ def inspect(topo, target, pattern, bus_root=BUS, after=False):
                 f"{b}: host driver {drv}; refusing removal or rebinding")
         require(not (path / "boot_vga").exists() or (path / "boot_vga").read_text().strip() == "0",
                 f"{b}: boot VGA device")
-        require(not (path / "physfn").exists() and not list(path.glob("virtfn*")),
+        require(not (path / "physfn").exists() and not (path / "physfn").is_symlink()
+                and not list(path.glob("virtfn*")),
                 f"{b}: SR-IOV function or active VFs")
         if (path / "sriov_numvfs").exists():
             require((path / "sriov_numvfs").read_text().strip() == "0", f"{b}: active VFs")
