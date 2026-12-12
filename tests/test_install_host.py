@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Offline installer transaction tests. No actual host or systemd changes."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import stat
@@ -183,6 +184,118 @@ class Transactions(unittest.TestCase):
         (directory / "0.after").write_bytes(b"changed")
         with self.assertRaisesRegex(i.Refuse, "integrity"):
             self.store.begin(token, "rollback")
+
+    def test_final_inventory_drift_during_reload_retains_pending(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+
+        def reload_with_drift():
+            self.put("/usr/local/sbin/tool", b"unreviewed reload change", 0o755)
+
+        with self.assertRaisesRegex(i.Refuse, "final transaction verification"):
+            self.store.finish(two, "after", reload_with_drift)
+        self.assertEqual(self.store.token(), one)
+        self.assertTrue(self.store.pending.exists())
+
+    def test_snapshot_changed_after_initial_preflight_refused(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        real_read = i.read
+        snapshot = self.state / two / "1.after"
+        reads = 0
+
+        def changed_read(path):
+            nonlocal reads
+            raw, mode = real_read(path)
+            if path == snapshot:
+                reads += 1
+                if reads >= 2:
+                    return b"unreviewed snapshot", mode
+            return raw, mode
+
+        with patch.object(i, "read", side_effect=changed_read):
+            with self.assertRaisesRegex(i.Refuse, "snapshot changed before write"):
+                self.store.finish(two, "after", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertEqual(self.read("/etc/systemd/system/unit.service"), A["/etc/systemd/system/unit.service"])
+        self.assertTrue(self.store.pending.exists())
+
+    def test_drift_after_preflight_before_later_write_refused(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        real_write = i.write
+        tool = self.path("/usr/local/sbin/tool")
+        unit = self.path("/etc/systemd/system/unit.service")
+
+        def changed_write(path, raw, mode):
+            real_write(path, raw, mode)
+            if path == tool:
+                real_write(unit, b"unreviewed later destination", 0o644)
+
+        with patch.object(i, "write", side_effect=changed_write):
+            with self.assertRaisesRegex(i.Refuse, "drift before write"):
+                self.store.finish(two, "after", self.reload)
+        self.assertEqual(unit.read_bytes(), b"unreviewed later destination")
+        self.assertEqual(self.store.token(), one)
+        self.assertTrue(self.store.pending.exists())
+
+    def test_head_change_during_reload_not_overwritten(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+
+        def reload_with_head_change():
+            i.write(self.store.current, i.encode({"id": "a"*32}), 0o600)
+
+        with self.assertRaisesRegex(i.Refuse, "head changed during operation"):
+            self.store.finish(two, "after", reload_with_head_change)
+        self.assertEqual(self.store.token(), "a"*32)
+        self.assertTrue(self.store.pending.exists())
+
+    def test_duplicate_metadata_keys_refused(self):
+        token = self.install()
+        i.write(self.store.current, ('{"id":"'+token+'","id":"'+token+'"}').encode(), 0o600)
+        with self.assertRaisesRegex(i.Refuse, "duplicate installer metadata key"):
+            self.store.token()
+
+    def test_corrupt_predecessor_refused_before_rollback(self):
+        one = self.install()
+        two = self.install(B)
+        (self.state / one / "0.after").write_bytes(b"corrupt previous transaction")
+        with self.assertRaisesRegex(i.Refuse, "snapshot integrity"):
+            self.store.begin(two, "rollback")
+        self.assertEqual(self.store.token(), two)
+        self.assertFalse(self.store.pending.exists())
+
+    def test_wrong_predecessor_snapshot_refused(self):
+        one = self.install()
+        two = self.install(B)
+        manifest = self.state / two / "manifest.json"
+        data = i.load_json(manifest)
+        wrong = b"not the previous installed bytes"
+        i.write(self.state / two / "0.before", wrong, 0o600)
+        data["entries"][0]["before"]["sha256"] = i.sha(wrong)
+        i.write(manifest, i.encode(data), 0o600)
+        with self.assertRaisesRegex(i.Refuse, "predecessor does not match"):
+            self.store.begin(two, "rollback")
+        self.assertFalse(self.store.pending.exists())
+        self.assertEqual(self.store.token(), two)
+
+    def test_wrong_installed_mode_or_config_snapshot_refused(self):
+        self.put(i.CONF, b"reviewed config", 0o644)
+        token = self.store.stage(A)
+        manifest = self.state / token / "manifest.json"
+        original = i.load_json(manifest)
+        for index, mode in ((0, 0o700), (2, 0o600)):
+            data = json.loads(json.dumps(original))
+            data["entries"][index]["after"]["mode"] = mode
+            i.write(manifest, i.encode(data), 0o600)
+            with self.subTest(index=index), self.assertRaises(i.Refuse):
+                self.store.begin(token, "install")
+            self.assertFalse(self.store.pending.exists())
 
     def test_symlink_hardlink_fifo_and_writable_files_refused(self):
         p = self.path("/usr/local/sbin/tool")
