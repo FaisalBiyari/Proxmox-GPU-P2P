@@ -5,6 +5,10 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import stat
+import subprocess
+import sys
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch, Mock
@@ -132,6 +136,45 @@ class HookTests(unittest.TestCase):
             runner.assert_not_called()
 
 
+class FileOpenTests(unittest.TestCase):
+    def test_fifo_refusal_does_not_block(self):
+        # Use a bounded subprocess: if O_NONBLOCK regresses, CI fails quickly
+        # instead of hanging in a root-only open. No host files are accessed.
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "fifo"
+            os.mkfifo(fifo)
+            for file, function in (("hooks/vm-guard.py", "secure_open"),
+                                   ("scripts/gpu-p2p-acs.py", "safe_fd")):
+                code = (
+                    "import importlib.util,os,sys\n"
+                    "spec=importlib.util.spec_from_file_location('fixture',sys.argv[1])\n"
+                    "m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n"
+                    "try:\n"
+                    "    fd=getattr(m,sys.argv[2])(sys.argv[3],os.O_RDONLY)\n"
+                    "except m.Refuse:\n"
+                    "    sys.exit(0)\n"
+                    "else:\n"
+                    "    os.close(fd);sys.exit(1)\n")
+                with self.subTest(file=file):
+                    result = subprocess.run([sys.executable, "-I", "-c", code,
+                                             str(ROOT / file), function, str(fifo)], timeout=5,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reject_linked_or_unsafe_owned_files(self):
+        for module, opener in ((g, g.secure_open), (a, a.safe_fd)):
+            for mode, links in ((0o600, 2), (0o666, 1), (0o4600, 1)):
+                info = SimpleNamespace(st_mode=stat.S_IFREG | mode, st_uid=0, st_nlink=links)
+                with self.subTest(module=module.__name__, mode=mode, links=links), \
+                     patch.object(module.os, "open", return_value=123) as opened, \
+                     patch.object(module.os, "fstat", return_value=info), \
+                     patch.object(module.os, "close") as closed:
+                    with self.assertRaises(module.Refuse):
+                        opener(Path("/unused-fixture"), os.O_RDONLY)
+                    self.assertTrue(opened.call_args.args[1] & os.O_NONBLOCK)
+                    closed.assert_called_once_with(123)
+
+
 class EntryPointTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -167,6 +210,44 @@ class EntryPointTests(unittest.TestCase):
              patch.object(a, "Topology", side_effect=AssertionError("must not access PCI")), \
              patch.object(r, "recover", side_effect=AssertionError("must not apply recovery")):
             return r.main(args)
+
+    def test_acs_reads_config_after_lock_acquisition(self):
+        held = False
+
+        @contextlib.contextmanager
+        def lock():
+            nonlocal held
+            held = True
+            try:
+                yield
+            finally:
+                held = False
+
+        def open_config(path, flags, **kwargs):
+            self.assertTrue(held, "ACS config opened before shared lock")
+            return os.open(path, flags)
+
+        with patch.object(a, "CONF", self.path), patch.object(a, "STATE", self.state), \
+             patch.object(a.os, "geteuid", return_value=0), \
+             patch.object(a, "load_guard", return_value=g), \
+             patch.object(a, "safe_fd", side_effect=open_config), \
+             patch.object(a, "locked_state", side_effect=lock), \
+             patch.object(a, "Journal", return_value=Mock(records={})), \
+             patch.object(g, "require_no_rescan_failure"):
+            a.main(["--from-conf"])
+        self.assertFalse(held)
+
+    def test_acs_check_refuses_outstanding_recovery_before_pci(self):
+        self.write({**REFERENCE, "P2P_ENABLED": "YES", "ACS_TRUSTED_SINGLE_OWNER": "YES"})
+        with patch.object(a, "CONF", self.path), patch.object(a, "STATE", self.state), \
+             patch.object(a.os, "geteuid", return_value=0), \
+             patch.object(a, "load_guard", return_value=g), \
+             patch.object(a, "safe_fd", side_effect=lambda path, flags, **kw: os.open(path, flags)), \
+             patch.object(a, "locked_state", side_effect=contextlib.nullcontext), \
+             patch.object(g, "require_no_rescan_failure", side_effect=g.Refuse("pending recovery")), \
+             patch.object(a, "Topology", side_effect=AssertionError("must not access PCI")):
+            with self.assertRaisesRegex(g.Refuse, "pending recovery"):
+                a.main(["--from-conf", "--check"])
 
     def test_default_acs_no_hardware(self):
         self.run_acs(["--from-conf"])
