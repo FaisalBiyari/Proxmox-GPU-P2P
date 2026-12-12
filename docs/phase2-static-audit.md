@@ -64,6 +64,55 @@ matching emulated PCIe topology before expanding the supported scope.
 Do not interpret successful compilation, arithmetic tests or the existing
 missing-topology refusal boot as proof of that positive path.
 
+Batch 2's complete qualification passed at 8648cb7
+(run 49031382158; 286 Python tests and all eight jobs).
+
+## Batch 3: complete-region firmware preflight and file transactions
+
+SeaBIOS creates zero-sized entries for empty bridge windows. These no
+longer fail high-memory planning just because they have no resource size,
+nor pass through the normal addr + size - 1 limit calculation. The enabled
+firmware writes explicitly disabled I/O, memory and prefetch windows and
+requires readback showing they are disabled. Enabled bridge I/O reserve
+sizes are rounded to their required alignment. Before resource-register
+programming, the enabled allocator checks ordinary and fixed regions,
+alignment, bridge granularity, address width, parent-window containment,
+fixed overlap, and unique child-window propagation in ascending bus order.
+This is in addition to the checked arithmetic and fixed-register readback.
+The disabled firmware continues to use its upstream allocation path.
+
+Eight new CPU cases compile the real region and empty-window functions
+from the patch under UBSan with simulated region lists and PCI registers.
+They cover a valid layout with ordinary and fixed regions and an empty
+window, containment failure, alignment/granularity failure, overlaps,
+mixed placement in one region, invalid child bus/duplicate windows,
+32-bit resources placed high, and empty-window programming/readback
+failure. These are targeted functions, not an emulated PCI endpoint or
+a positive full SeaBIOS boot with the planned GPU topology.
+
+The installer now rejects duplicate metadata keys, inconsistent
+predecessor snapshots and invalid installed modes/config snapshots.
+Recheck the destination immediately before each write and the exact
+snapshot content/mode before using it. Revalidate the complete intended
+file inventory and transaction metadata after daemon-reload and again
+after updating the head. The pending marker is removed only after those
+checks. Rollback still preserves the administrator-managed configuration.
+Ten additional isolated root fixtures cover late destination or snapshot
+drift, metadata ambiguity, predecessor corruption/mismatch, altered modes,
+unexpected head changes and interruption after the head update but before
+clearing the marker (both install and rollback). These checks assume
+cooperating maintenance locks and trusted root; they are not a defense
+against concurrent privileged writers or a proof of filesystem-wide
+atomicity or physical hardware recovery.
+
+CI now requires 304 Python test cases (281 ordinary, 23 root fixtures).
+All eight firmware helper tests passed in run 49033540749; the first
+eight new installer cases passed in run 49033454471. Superseded workflows
+may be cancelled. Require the final full CI at the actual candidate SHA
+before using the new code, and qualify the full positive firmware path
+during the next simulated-hardware stage. Physical qualification and
+historical publication blockers are unchanged.
+
 ## Migration and constraints
 
 The strengthened checks are intentionally fail-closed. Inspect actual
@@ -86,12 +135,12 @@ expected map and full recovery manifest; no inferred size is accepted.
 
 Stage 1 remains open. Next review batches should address:
 
-- Firmware complete-region allocation/containment, empty-window behavior
-  and positive-path register programming using matching simulated devices.
+- Firmware positive-path register programming and end-to-end successful
+  boot using matching simulated devices (Stage 2).
 - Recovery lifecycle interlocks, partial-write and interruption coverage;
   physical parent-bus side effects remain unqualified.
-- Installer transaction interruption boundaries, path/ownership and
-  schema integrity, including rollback under partial updates.
+- Further installer fault injection at filesystem durability boundaries,
+  service races and path integrity; actual PVE behavior remains unqualified.
 - Guest PCI/KFD and kernel diagnostic consistency, including evidence
   freshness and ambiguous device mappings.
 - HIP cleanup and asynchronous error paths, collective metadata,
