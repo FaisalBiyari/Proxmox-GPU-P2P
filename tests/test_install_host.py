@@ -185,6 +185,47 @@ class Transactions(unittest.TestCase):
         with self.assertRaisesRegex(i.Refuse, "integrity"):
             self.store.begin(token, "rollback")
 
+    def test_interrupted_commit_after_head_update_recovers_previous(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        real_remove = i.remove
+
+        def interrupted_remove(path):
+            if path == self.store.pending:
+                raise OSError("interrupted before marker removal")
+            real_remove(path)
+
+        with patch.object(i, "remove", side_effect=interrupted_remove):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.store.finish(two, "after", self.reload)
+        self.assertEqual(self.store.token(), two)
+        self.assertTrue(self.store.pending.exists())
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertEqual(self.read("/usr/local/sbin/tool"), A["/usr/local/sbin/tool"])
+        self.assertFalse(self.store.pending.exists())
+
+    def test_interrupted_rollback_after_head_update_is_idempotent(self):
+        one = self.install()
+        two = self.install(B)
+        self.store.begin(two, "rollback")
+        real_remove = i.remove
+
+        def interrupted_remove(path):
+            if path == self.store.pending:
+                raise OSError("interrupted before marker removal")
+            real_remove(path)
+
+        with patch.object(i, "remove", side_effect=interrupted_remove):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertTrue(self.store.pending.exists())
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+        self.assertFalse(self.store.pending.exists())
+
     def test_final_inventory_drift_during_reload_retains_pending(self):
         one = self.install()
         two = self.store.stage(B)
