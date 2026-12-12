@@ -108,7 +108,7 @@ class FixtureTests(unittest.TestCase):
 
     def set_bar(self, base):
         end = base + SIZE - 1 if base else SIZE - 1
-        (self.gpu / "resource").write_text(f"{base:#018x} {end:#018x} 0x2200\n")
+        (self.gpu / "resource").write_text(f"{base:#018x} {end:#018x} 0x102200\n")
 
     def topology(self):
         return a.Topology(self.pci)
@@ -151,13 +151,29 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(r.Refuse):
             self.inspect(after=True)
 
+    def test_invalid_bar_type_never_authorizes_recovery(self):
+        for base in (0, BASE):
+            for flags in (0x2200, 0x102300, 0x200):
+                with self.subTest(base=base, flags=flags):
+                    (self.gpu / "resource").write_text(
+                        f"{base:#x} {base+SIZE-1:#x} {flags:#x}\n")
+                    with self.assertRaises(r.Refuse):
+                        self.inspect()
+                    self.assertEqual(self.operations, [])
+
+    def test_readiness_refuses_changed_bar_type(self):
+        self.recover()
+        (self.gpu / "resource").write_text(f"{BASE:#x} {BASE+SIZE-1:#x} 0x2200\n")
+        with self.assertRaises(g.Refuse):
+            self.fake_ready_check()
+
     def test_changed_bar_address(self):
         self.set_bar(BASE + SIZE)
         with self.assertRaises(r.Refuse):
             self.inspect()
 
     def test_wrong_bar_size(self):
-        (self.gpu / "resource").write_text(f"{BASE:#x} {BASE+4095:#x} 0x2200\n")
+        (self.gpu / "resource").write_text(f"{BASE:#x} {BASE+4095:#x} 0x102200\n")
         with self.assertRaises(r.Refuse):
             self.inspect()
 
