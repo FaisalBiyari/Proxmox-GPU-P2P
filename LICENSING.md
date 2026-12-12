@@ -60,9 +60,10 @@ variants. These packages are evidence for review, not a determination
 that every licensing, source-provenance or hardware requirement has been
 met. The workflow does not publish deployable ROMs or create releases.
 Release integrity, actual source completeness, the third-party notice
-review and hardware qualification are independent gates. Do not make
-the private repository public until historical releases and artifacts
-have been addressed as well.
+review and hardware qualification are independent gates. The repository
+is already public by maintainer decision; historical releases, retained
+artifacts and source history must still be remediated and reviewed. Public
+visibility is not a licensing clearance or approval to redistribute ROMs.
 
 ## Upstream notice inventory and review
 
@@ -85,9 +86,10 @@ upstream revision and patch are useful provenance, but the current
 repository does not establish that the exact released binary has
 complete matching source. The old release must not be exposed publicly
 as a qualified or compliant binary distribution. Preserve its evidence
-privately; before changing repository visibility, archive/remove or
-replace the historical release assets through a separately verified
-release operation, and review retained Actions artifacts and old tags.
+privately; archive and withdraw the historical release assets through a
+separately verified release operation, and review retained Actions
+artifacts and old tags. See [the remediation procedure](docs/50-public-exposure.md).
+Do not substitute a newly built ROM for the historical asset.
 Do not silently move the existing tag or substitute a different binary
 under its original checksum.
 
