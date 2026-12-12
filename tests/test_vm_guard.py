@@ -118,7 +118,7 @@ class HostTests(unittest.TestCase):
             (self.pci / addr).symlink_to(d)
             (d / "vendor").write_text("0x1002\n")
             (d / "device").write_text("0x73a1\n")
-            (d / "resource").write_text("0xc0000000000 0xc07ffffffff 0x2200\n")
+            (d / "resource").write_text("0xc0000000000 0xc07ffffffff 0x102200\n")
             (d / "reset_method").write_text("\n")
             (d / "driver").symlink_to("/sys/bus/pci/drivers/vfio-pci")
             self.paths[addr] = d
@@ -245,10 +245,28 @@ class HostTests(unittest.TestCase):
         self.assert_no_acs()
 
     def test_unassigned_zero_padded_bar_refused(self):
-        (self.paths[A] / "resource").write_text("0x0000000000000000 0x0000000000000000 0x2200\n")
+        (self.paths[A] / "resource").write_text("0x0000000000000000 0x0000000000000000 0x102200\n")
         with self.assertRaises(g.Refuse):
             self.guard()
         self.assert_no_acs()
+
+    def test_wrong_bar_type_refused(self):
+        for flags in (0x2200, 0x102300, 0x102200 | 0x20000000):
+            with self.subTest(flags=flags):
+                (self.paths[A] / "resource").write_text(f"0xc0000000000 0xc07ffffffff {flags:#x}\n")
+                with self.assertRaises(g.Refuse):
+                    self.guard()
+                self.assert_no_acs()
+
+    def test_unsupported_gpu_partitions_or_boot_vga_refused(self):
+        for name, value in (("boot_vga","1"), ("sriov_numvfs","1"), ("physfn", "")):
+            with self.subTest(name=name):
+                path = self.paths[A] / name
+                path.write_text(value)
+                with self.assertRaises(g.Refuse):
+                    self.guard()
+                self.assert_no_acs()
+                path.unlink()
 
     def test_identity_mismatch(self):
         (self.paths[A] / "device").write_text("0x1234")
