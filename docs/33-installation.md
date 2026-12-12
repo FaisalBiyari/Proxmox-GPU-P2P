@@ -66,7 +66,10 @@ unexpected drift of tracked components, except the administrator-managed
 configuration. The transaction records old/new SHA-256 digests and modes,
 snapshots old and new file contents, writes a persistent pending marker,
 atomically replaces individual files, reloads systemd, and clears the
-marker only after successful completion. Multiple files are NOT an
+marker only after rechecking the complete installed file inventory, exact
+snapshot hashes/modes, metadata and transaction head. Each write is
+preceded by a fresh destination and source snapshot check. Duplicate
+metadata keys and inconsistent predecessor snapshots are refused. Multiple files are NOT an
 atomic filesystem transaction. Do not resume VM operation during changes.
 The marker lives at /var/lib/proxmox-gpu-p2p/installer/pending.json; the
 updated guard and service units refuse operation while it exists. Older
@@ -160,8 +163,10 @@ sudo /usr/bin/python3 -I scripts/install-host.py recover --maintenance
 Recovery restores the pre-install snapshot, or resumes the rollback
 toward the preceding snapshot if a rollback was interrupted. It checks
 that each nonconfig file still matches an approved before/after snapshot,
-and refuses unexpected drift or corrupt backups. It preserves current
-configuration. If recovery refuses, do not edit hashes or delete the
+and refuses unexpected drift or corrupt backups. It validates the prior
+transaction's snapshots before adopting its head, and can recover even
+if an interruption occurred after the head update but before removal of
+the pending marker. It preserves current configuration. If recovery refuses, do not edit hashes or delete the
 marker; use independent backups and investigate offline. Preserve the
 history and do not restart managed workloads until configuration,
 hardware and all qualification steps have been reviewed.
