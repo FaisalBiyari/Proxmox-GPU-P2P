@@ -20,15 +20,15 @@ class Fake:
 
 class GateTests(unittest.TestCase):
     def fixture(self):
-        return [Fake(f"{module}.{'Transactions' if module == 'test_install_host' and n < 13 else 'Other'}.test_{n}")
+        return [Fake(f"{module}.{'Transactions' if module == 'test_install_host' and n < ci.ROOT_MINIMUM else 'Other'}.test_{n}")
                 for module, count in ci.MINIMUM.items() for n in range(count)]
 
     def test_partitions_cover_every_fixture_once(self):
         tests = self.fixture()
         normal, count = ci.select(tests)
         roots, _ = ci.select([t for t in tests if t.id().startswith("test_install_host.")], True)
-        self.assertEqual(count, 13)
-        self.assertEqual(len(roots), 13)
+        self.assertEqual(count, ci.ROOT_MINIMUM)
+        self.assertEqual(len(roots), ci.ROOT_MINIMUM)
         self.assertEqual({t.id() for t in normal + roots}, {t.id() for t in tests})
         self.assertFalse({t.id() for t in normal} & {t.id() for t in roots})
 
