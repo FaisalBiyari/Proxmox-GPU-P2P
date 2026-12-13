@@ -88,7 +88,7 @@ jobs:
           test -s seabios-p2p-disabled-source.tar.gz
           test -s seabios-p2p-synthetic-source.tar.gz
           printf '%s\n' 'CI test images only; NOT qualified for deployment. No hardware was tested.' > README.txt
-          python3 ../p2p/scripts/verify-rom-evidence.py create . --project-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          python3 ../p2p/scripts/verify-rom-evidence.py create . --project-commit "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --upstream-tree ../seabios
           sha256sum -c SHA256SUMS
       # Until the historical-release and full notice review is complete,
       # distribute binaries only to the private repository's reviewers.

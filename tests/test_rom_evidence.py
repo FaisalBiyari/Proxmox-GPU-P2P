@@ -4,6 +4,11 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import subprocess
+import zlib
+from unittest.mock import patch
+from types import SimpleNamespace
 from pathlib import Path
 import tarfile
 import tempfile
@@ -14,6 +19,8 @@ spec = importlib.util.spec_from_file_location("evidence", ROOT / "scripts/verify
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
 PROJECT = "1" * 40
+PROJECT_BYTES = {name: (ROOT / name).read_bytes() for name in
+                 v.PROJECT_FILES | {"tests/fixtures/synthetic-rom-profile.json"}}
 
 
 def archive(path, files):
@@ -32,7 +39,8 @@ def sources(variant, binary):
         "src/fw/pciinit.c": b"fixture modified source",
         "scripts/buildversion.py": b"fixture",
     }
-    tracked = [{"path": k, "sha256": hashlib.sha256(val).hexdigest()}
+    tracked = [{"path": k, "sha256": hashlib.sha256(val).hexdigest(),
+                "text": True, "notice_matches": []}
                for k, val in upstream.items()]
     result = {"seabios/" + k: val for k, val in upstream.items()}
     result.update({
@@ -75,46 +83,52 @@ class EvidenceTests(unittest.TestCase):
         self.archives = {}
         for variant in v.VARIANTS:
             first = self.pkg / v.NAMES[variant]
-            first.write_bytes(variant.encode())
+            first.write_bytes(variant.encode().ljust(v.ROM_SIZE, b"\0"))
             second = self.root / variant
             second.write_bytes(first.read_bytes())
             v.rebuild_receipt(variant, first, second, self.pkg / f"rebuild-{variant}.json")
             self.archives[variant] = sources(variant, v.record(first))
             self.make_archive(variant)
+        self.expected = {"tracked": {e["path"] for e in json.loads(
+            self.archives["disabled"]["build-evidence/upstream-notices.json"])["files"]},
+            "variants": {variant: {name.removeprefix("seabios/"): raw
+                                   for name, raw in self.archives[variant].items()
+                                   if name.startswith("seabios/") and name not in
+                                   ("seabios/.version","seabios/.config")} for variant in v.VARIANTS}}
 
     def make_archive(self, variant):
         archive(self.pkg / f"seabios-p2p-{variant}-source.tar.gz", self.archives[variant])
 
     def create(self):
-        v.provenance(self.pkg, PROJECT, "123", "1")
+        v.provenance(self.pkg, PROJECT, "123", "1", PROJECT_BYTES, self.expected)
 
     def test_complete_evidence(self):
         self.create()
-        v.verify(self.pkg, PROJECT, "123", "1")
+        v.verify(self.pkg, PROJECT, "123", "1", PROJECT_BYTES, self.expected)
 
     def test_wrong_identity_or_attempt(self):
         self.create()
         for project, run, attempt in (("2"*40,"123","1"), (PROJECT,"124","1"), (PROJECT,"123","2")):
             with self.subTest(run=run, attempt=attempt), self.assertRaises(ValueError):
-                v.verify(self.pkg, project, run, attempt)
+                v.verify(self.pkg, project, run, attempt, PROJECT_BYTES, self.expected)
 
     def test_modified_binary_or_extra_file(self):
         self.create()
         p = self.pkg / v.NAMES["disabled"]
         p.write_bytes(b"tampered")
         with self.assertRaisesRegex(ValueError, "digest"):
-            v.verify(self.pkg, PROJECT, "123", "1")
-        p.write_bytes(b"disabled")
+            v.verify(self.pkg, PROJECT, "123", "1", PROJECT_BYTES, self.expected)
+        p.write_bytes(b"disabled".ljust(v.ROM_SIZE,b"\0"))
         (self.pkg / "extra").touch()
         with self.assertRaisesRegex(ValueError, "entries"):
-            v.verify(self.pkg, PROJECT, "123", "1")
+            v.verify(self.pkg, PROJECT, "123", "1", PROJECT_BYTES, self.expected)
 
     def test_changed_checksum(self):
         self.create()
         p = self.pkg / "SHA256SUMS"
         p.write_text(p.read_text() + p.read_text().splitlines()[0] + "\n")
         with self.assertRaisesRegex(ValueError, "checksum"):
-            v.verify(self.pkg, PROJECT, "123", "1")
+            v.verify(self.pkg, PROJECT, "123", "1", PROJECT_BYTES, self.expected)
 
     def test_rebuild_mismatch_and_same_file(self):
         first = self.pkg / v.NAMES["disabled"]
@@ -136,8 +150,8 @@ class EvidenceTests(unittest.TestCase):
             data[path] = b"tampered"
             self.make_archive("disabled")
             with self.subTest(path=path), self.assertRaises(ValueError):
-                v.source_archive(self.pkg / "seabios-p2p-disabled-source.tar.gz",
-                                 "disabled", PROJECT, v.record(self.pkg / v.NAMES["disabled"]), ROOT)
+                v.source_archive(v.capture(self.pkg / "seabios-p2p-disabled-source.tar.gz"),
+                                 "disabled", PROJECT, v.record(self.pkg / v.NAMES["disabled"]), PROJECT_BYTES, self.expected)
             data[path] = orig
 
     def test_different_normalized_config(self):
@@ -154,8 +168,8 @@ class EvidenceTests(unittest.TestCase):
             data[key] = replacement
             self.make_archive("disabled")
             with self.subTest(key=key), self.assertRaises(ValueError):
-                v.source_archive(self.pkg / "seabios-p2p-disabled-source.tar.gz",
-                                 "disabled", PROJECT, v.record(self.pkg / v.NAMES["disabled"]), ROOT)
+                v.source_archive(v.capture(self.pkg / "seabios-p2p-disabled-source.tar.gz"),
+                                 "disabled", PROJECT, v.record(self.pkg / v.NAMES["disabled"]), PROJECT_BYTES, self.expected)
             data[key] = orig
 
     def test_reject_archive_path_traversal_links_duplicates(self):
@@ -174,6 +188,112 @@ class EvidenceTests(unittest.TestCase):
         archive(p, {"file": b"a", "./file": b"b"})
         with self.assertRaisesRegex(ValueError, "duplicate"):
             v.archive_files(p)
+
+    def test_self_consistent_forged_source_refused(self):
+        data=self.archives["disabled"]
+        name="seabios/src/fw/pciinit.c"
+        data[name]=b"forged source"
+        inventory=json.loads(data["build-evidence/upstream-notices.json"])
+        for entry in inventory["files"]:
+            if entry["path"]=="src/fw/pciinit.c":
+                entry["sha256"]=hashlib.sha256(data[name]).hexdigest()
+        data["build-evidence/upstream-notices.json"]=json.dumps(inventory).encode()
+        self.make_archive("disabled")
+        with self.assertRaisesRegex(ValueError,"independent pinned reconstruction"):
+            self.create()
+        self.assertFalse((self.pkg/"PROVENANCE.json").exists())
+
+    def test_notice_inventory_cannot_omit_track(self):
+        data=self.archives["disabled"]
+        inventory=json.loads(data["build-evidence/upstream-notices.json"])
+        inventory["files"]=[e for e in inventory["files"] if e["path"]!="Makefile"]
+        inventory["tracked_files"]-=1
+        del data["seabios/Makefile"]
+        data["build-evidence/upstream-notices.json"]=json.dumps(inventory).encode()
+        self.make_archive("disabled")
+        with self.assertRaisesRegex(ValueError,"missing upstream tracked source"):
+            self.create()
+
+    def test_forged_profile_even_with_enabled_marker_refused(self):
+        self.archives["synthetic"]["seabios/src/fw/p2p-profile.h"] += b"// unreviewed\n"
+        self.make_archive("synthetic")
+        with self.assertRaisesRegex(ValueError,"independent pinned reconstruction"):
+            self.create()
+
+    def test_capture_refuses_symlink_hardlink_fifo_writable_and_drift(self):
+        p=self.root/"file"
+        target=self.root/"target"
+        target.write_bytes(b"abc")
+        for make in (lambda:p.symlink_to(target),lambda:os.link(target,p),lambda:os.mkfifo(p)):
+            make()
+            with self.subTest(make=make), self.assertRaises((ValueError,OSError)):
+                v.capture(p)
+            p.unlink()
+        p.write_bytes(b"abc")
+        p.chmod(0o666)
+        with self.assertRaises(ValueError):
+            v.capture(p)
+        p.chmod(0o600)
+        st=p.stat()
+        fields=("st_dev","st_ino","st_mode","st_uid","st_gid","st_nlink",
+                "st_size","st_mtime_ns","st_ctime_ns")
+        changed=SimpleNamespace(**{k:getattr(st,k) for k in fields})
+        changed.st_ctime_ns+=1
+        with patch.object(v.os,"fstat",side_effect=[st,changed]):
+            with self.assertRaisesRegex(ValueError,"file changed"):
+                v.capture(p)
+
+    def test_gzip_and_tar_trailing_data_and_expansion_bound(self):
+        p=self.root/"archive.tar.gz"
+        archive(p,{"file":b"data"})
+        raw=p.read_bytes()
+        for bad in (raw+b"garbage",raw+raw,raw[:-4]):
+            with self.subTest(bad=len(bad)), self.assertRaises((ValueError,zlib.error)):
+                v.archive_bytes(bad)
+        expanded=zlib.decompress(raw,16+zlib.MAX_WBITS)
+        with patch.object(v,"MAX_TAR",len(expanded)-1):
+            with self.assertRaises(ValueError):
+                v.archive_bytes(raw)
+        for bad in (expanded+b"x"*512, expanded[:1024]):
+            with self.assertRaises((ValueError,tarfile.TarError)):
+                v.tar_files(bad)
+
+    def test_archive_file_directory_collision_refused(self):
+        p=self.root/"conflict.tar.gz"
+        archive(p,{"file":b"x","file/child":b"y"})
+        with self.assertRaisesRegex(ValueError,"crosses a regular file"):
+            v.archive_files(p)
+
+    def test_exact_rom_size_required(self):
+        p=self.root/"short1"
+        q=self.root/"short2"
+        p.write_bytes(b"same")
+        q.write_bytes(b"same")
+        with self.assertRaisesRegex(ValueError,"256 KiB"):
+            v.rebuild_receipt("disabled",p,q,self.root/"receipt.json")
+
+    def test_no_publication_on_late_snapshot_change(self):
+        real=v.unchanged
+        def drift(directory,captured):
+            if "PROVENANCE.json" in captured:
+                (directory/"toolchain.txt").write_text("changed after publication")
+            real(directory,captured)
+        with patch.object(v,"unchanged",side_effect=drift):
+            with self.assertRaisesRegex(ValueError,"package changed"):
+                self.create()
+        self.assertFalse((self.pkg/"PROVENANCE.json").exists())
+        self.assertFalse((self.pkg/"SHA256SUMS").exists())
+
+    def test_strict_digest_types_and_nonfinite_json(self):
+        self.create()
+        p=self.pkg/"PROVENANCE.json"
+        m=json.loads(p.read_text())
+        m["files"]["README.txt"]["bytes"]=float(m["files"]["README.txt"]["bytes"])
+        p.write_text(json.dumps(m))
+        with self.assertRaisesRegex(ValueError,"file digest"):
+            v.verify(self.pkg,PROJECT,"123","1",PROJECT_BYTES,self.expected)
+        with self.assertRaisesRegex(ValueError,"nonfinite"):
+            v.decode_json(b'{"x":NaN}')
 
     def test_source_inventory_requires_every_file(self):
         del self.archives["disabled"]["seabios/Makefile"]
