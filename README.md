@@ -91,8 +91,9 @@ unchanged or copy its addresses onto another host.
    Require the reviewed version-2 manifest, independently recorded host digest,
    current-boot report and `VERIFY-IDENTITY: PASS` before raw P2P tests.
 7. **Validate raw P2P**: follow [docs/42-raw-p2p.md](docs/42-raw-p2p.md);
-   require exit 0 and complete `PEER3: PASS` for all directed pairs and
-   three transfer modes. Compare bandwidth against actual hardware baselines.
+   require the manifest-bound runner, exit 0, `PEER3 EVIDENCE PASS` and
+   complete `PEER3: PASS` for all directed pairs and three transfer modes.
+   Preserve the v2 receipt and compare bandwidth against actual hardware baselines.
 8. **Validate RCCL**: follow [docs/44-rccl-validation.md](docs/44-rccl-validation.md)
    for the all-rank FP32 SUM test and separate per-rank channel evidence audit.
    Both gates must pass before application testing.
