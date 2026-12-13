@@ -446,7 +446,8 @@ def check_separate_chains(pci, owners):
 
 def boot_id():
     value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value),
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value)
+            and value != "00000000-0000-0000-0000-000000000000",
             "cannot establish boot ID")
     return value
 
@@ -495,8 +496,17 @@ def require_rescan_ready(data, pci=PCI, state=RESCAN_STATE):
     if enabled == "NO":
         return
     try:
-        with os.fdopen(secure_open(state / RESCAN_READY, os.O_RDONLY)) as f:
-            ready = json.load(f)
+        with os.fdopen(secure_open(state / RESCAN_READY, os.O_RDONLY), "rb") as f:
+            info = os.fstat(f.fileno())
+            require(stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4096,
+                    "BAR recovery readiness must be a bounded private record")
+            raw = f.read(4097)
+            final = os.fstat(f.fileno())
+            require(len(raw) == info.st_size and
+                    (info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                    (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
+                    "BAR recovery readiness changed while reading")
+            ready = json.loads(raw, object_pairs_hook=unique_json)
     except FileNotFoundError as exc:
         raise Refuse("enabled BAR recovery has not passed this boot; run the recovery service") from exc
     require(ready == {"boot_id": boot_id(), "config": rescan_fingerprint(data)},
