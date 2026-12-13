@@ -264,6 +264,7 @@ class FixtureTests(unittest.TestCase):
         self.set_bar(0)
         (self.state / "acs-state.json").write_text(
             json.dumps({"version": 1, "boot_id": BOOT, "bridges": {PORT: {}}}))
+        (self.state / "acs-state.json").chmod(0o600)
         with self.assertRaises(r.Refuse):
             self.recover()
         self.assertEqual(self.operations, [])
