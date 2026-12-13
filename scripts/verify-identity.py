@@ -301,7 +301,9 @@ def kfd_snapshot(manifest, pci=PCI, kfd=KFD, drm=DRM):
     result = {}
     gpu_ids, minors = set(), set()
     for node in sorted(kfd.iterdir()):
-        require(re.fullmatch(r"[0-9]+", node.name), f"unexpected KFD node {node.name}")
+        require(re.fullmatch(r"0|[1-9][0-9]{0,9}", node.name)
+                and int(node.name) <= 0xffffffff and node.is_dir(),
+                f"unexpected/noncanonical KFD node {node.name}")
         gpu_id = decimal((node / "gpu_id").read_text().strip(), "gpu_id")
         if gpu_id == 0:  # CPU-only topology node
             continue
@@ -348,7 +350,8 @@ def kernel_log(runner=subprocess.run):
 
 def boot_id(path=BOOT_ID):
     value = path.read_text().strip()
-    require(str(uuid.UUID(value)) == value, "invalid guest boot ID")
+    parsed = uuid.UUID(value)
+    require(str(parsed) == value and parsed.int != 0, "invalid guest boot ID")
     return value
 
 
@@ -357,10 +360,17 @@ def verify(manifest, pci=PCI, kfd=KFD, drm=DRM, boot=BOOT_ID, efi=EFI, runner=su
     initial_boot = boot_id(boot)
     first = pci_snapshot(manifest, pci)
     nodes = kfd_snapshot(manifest, pci, kfd, drm)
-    log = kernel_log(runner)
+    kernel_log(runner)
     require(first == pci_snapshot(manifest, pci)
             and nodes == kfd_snapshot(manifest, pci, kfd, drm)
-            and initial_boot == boot_id(boot), "guest identity changed during verification")
+            and initial_boot == boot_id(boot) and not efi.exists(),
+            "guest identity changed during verification")
+    # Recheck diagnostics after the second PCI/KFD snapshot. New messages
+    # may have arrived during readback; the final readable snapshot must
+    # independently satisfy the error/loss policy. This is still not atomic.
+    log = kernel_log(runner)
+    require(initial_boot == boot_id(boot) and not efi.exists(),
+            "guest identity changed during verification")
     return {"boot_id": initial_boot, **first, "kfd": nodes, "kernel_log": log}
 
 
