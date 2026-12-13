@@ -9,6 +9,7 @@ import re
 import stat
 import statistics
 import time
+import uuid
 
 MIB = 1 << 20
 GIB = 1 << 30
@@ -161,6 +162,42 @@ def verify(torch, tensor, expected, trial, n):
 CONTROL_BYTES = 65536
 
 
+def unique_json_object(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, "duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_json_constant(value):
+    raise Refuse("nonfinite JSON constant")
+
+
+def decode_json(payload):
+    return json.loads(payload, object_pairs_hook=unique_json_object,
+                      parse_constant=reject_json_constant)
+
+
+def valid_boot_id(value):
+    require(isinstance(value, str), "invalid boot ID")
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as exc:
+        raise Refuse("invalid boot ID") from exc
+    require(str(parsed) == value and parsed.int != 0, "invalid boot ID")
+    return value
+
+
+def current_boot_id(path=Path("/proc/sys/kernel/random/boot_id")):
+    return valid_boot_id(path.read_text().strip())
+
+
+def bounded_text(value, limit=512):
+    return (isinstance(value, str) and 0 < len(value) <= limit
+            and value == value.strip() and value.isprintable())
+
+
 def gather(dist, value, n):
     # Explicit bounded JSON over CPU Gloo tensors. Avoid pickle and the
     # hidden NumPy dependency of PyTorch's all_gather_object implementation.
@@ -179,37 +216,75 @@ def gather(dist, value, n):
         for buf in received:
             length = int.from_bytes(bytes(buf[:4].tolist()), "little")
             require(0 < length <= CONTROL_BYTES - 4, "invalid control record length")
-            result.append(json.loads(bytes(buf[4:4+length].tolist()).decode("utf-8")))
+            result.append(decode_json(bytes(buf[4:4+length].tolist()).decode("utf-8")))
         return result
 
 
 def check_metadata(records, c):
+    valid_config(c)
     n = c["ranks"]
-    require(isinstance(records, list) and len(records) == n and
-            all(isinstance(r, dict) for r in records), "incomplete rank metadata")
+    fields = {"rank", "local_rank", "visible_count", "config", "host", "run_id",
+              "pid", "log_dir", "uuid", "device", "runtime", "environment", "boot_id"}
+    require(isinstance(records, list) and len(records) == n
+            and all(isinstance(r, dict) and set(r) == fields for r in records),
+            "incomplete or unexpected rank metadata")
     reference = records[0]
     pids = set()
+    uuids = []
     for rank, record in enumerate(records):
-        require(isinstance(record, dict) and record.get("rank") == rank
-                and record.get("local_rank") == rank and record.get("visible_count") == n
-                and record.get("config") == c, f"rank {rank}: inconsistent launch/configuration")
-        for key in ("host", "run_id", "log_dir", "runtime", "environment"):
-            require(key in record and record[key] == reference.get(key), f"rank {rank}: mismatching {key}")
-        pid = record.get("pid")
-        require(type(pid) is int and pid > 0 and pid not in pids, "duplicate/invalid rank process")
+        require(all(type(record[k]) is int for k in ("rank", "local_rank", "visible_count"))
+                and record["rank"] == record["local_rank"] == rank
+                and record["visible_count"] == n, f"rank {rank}: inconsistent rank identity")
+        valid_config(record["config"])
+        require(record["config"] == c, f"rank {rank}: inconsistent configuration")
+        require(bounded_text(record["host"], 255)
+                and re.fullmatch(r"[^:\s]+", record["host"])
+                and bounded_text(record["run_id"]) and record["run_id"].lower() != "none"
+                and bounded_text(record["log_dir"], 4096)
+                and Path(record["log_dir"]).is_absolute()
+                and str(Path(record["log_dir"])) == record["log_dir"]
+                and ".." not in Path(record["log_dir"]).parts
+                and "%" not in record["log_dir"]
+                and bounded_text(record["device"]), "invalid rank text metadata")
+        valid_boot_id(record["boot_id"])
+        runtime = record["runtime"]
+        require(isinstance(runtime, dict) and set(runtime) == {"torch", "hip", "rccl"}
+                and all(bounded_text(v) and v.lower() not in ("none", "unknown")
+                        for v in runtime.values()), "invalid runtime identity")
+        env = record["environment"]
+        require(isinstance(env, dict) and set(env) == set(VISIBILITY + TUNING)
+                and all(v is None or isinstance(v, str) and len(v) <= 4096
+                        and (not v or v.isprintable()) for v in env.values()),
+                "invalid visibility/tuning metadata")
+        for key in ("host", "run_id", "log_dir", "runtime", "environment", "boot_id"):
+            require(record[key] == reference[key], f"rank {rank}: mismatching {key}")
+        pid = record["pid"]
+        require(type(pid) is int and 0 < pid <= 0x7fffffff and pid not in pids,
+                "duplicate/invalid rank process")
         pids.add(pid)
-    uuids = [r.get("uuid") for r in records]
+        gpu_uuid = record["uuid"]
+        require(isinstance(gpu_uuid, str) and (not gpu_uuid or bounded_text(gpu_uuid)
+                and gpu_uuid.lower() not in ("none", "unknown")), "invalid GPU UUID")
+        uuids.append(gpu_uuid.casefold())
     known = [u for u in uuids if u]
+    require(not known or len(known) == n, "partial GPU UUID evidence")
     require(len(set(known)) == len(known), "duplicate visible GPU UUID")
+    # Some ROCm PyTorch builds expose no UUID. Numerical results alone do
+    # not qualify physical identity; require the manifest-bound log audit.
 
 
 def trial_result(records, trial, c):
     n = c["ranks"]
-    require(len(records) == n, "incomplete rank results")
+    valid_config(c)
+    require(type(trial) is int and 0 <= trial < c["warmup"] + c["iters"], "invalid trial index")
+    require(isinstance(records, list) and len(records) == n, "incomplete rank results")
     failures, durations = [], []
     for rank, record in enumerate(records):
-        require(isinstance(record, dict) and record.get("rank") == rank
-                and record.get("trial") == trial, "rank or trial sequence mismatch")
+        require(isinstance(record, dict) and set(record) ==
+                {"rank", "trial", "seconds", "wrong", "nonfinite", "first"}
+                and type(record["rank"]) is int and type(record["trial"]) is int
+                and record["rank"] == rank and record["trial"] == trial,
+                "rank or trial sequence mismatch")
         wrong, nonfinite = record.get("wrong"), record.get("nonfinite")
         require(type(wrong) is int and type(nonfinite) is int and
                 0 <= nonfinite <= wrong <= c["size_mib"] * MIB // 4,
@@ -262,15 +337,21 @@ def run_trials(torch, dist, group, device, synchronize, rank, c, *, mutate=None)
 
 
 def summary(results, c):
-    require(len(results) == c["warmup"] + c["iters"], "incomplete trial sequence")
+    valid_config(c)
+    require(isinstance(results, list) and len(results) == c["warmup"] + c["iters"],
+            "incomplete trial sequence")
     rates = []
     for i, r in enumerate(results):
-        require(r["trial"] == i and r["verified_ranks"] == c["ranks"]
-                and r["wrong"] == 0 and r["warmup"] == (i < c["warmup"]),
+        require(isinstance(r, dict) and set(r) == {"trial", "warmup", "rank_seconds",
+                "slowest_seconds", "algobw_gib_s", "busbw_gib_s", "verified_ranks", "wrong"}
+                and all(type(r[k]) is int for k in ("trial", "verified_ranks", "wrong"))
+                and type(r["warmup"]) is bool and r["trial"] == i
+                and r["verified_ranks"] == c["ranks"] and r["wrong"] == 0
+                and r["warmup"] == (i < c["warmup"]),
                 "incomplete verification")
         if not r["warmup"]:
             rates.append(r["busbw_gib_s"])
-    require(len(rates) == c["iters"] and all(math.isfinite(v) and v > 0 for v in rates),
+    require(len(rates) == c["iters"] and all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in rates),
             "invalid measured samples")
     return {"min_busbw_gib_s": min(rates), "median_busbw_gib_s": statistics.median(rates),
             "max_busbw_gib_s": max(rates)}
