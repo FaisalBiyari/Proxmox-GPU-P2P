@@ -2,6 +2,7 @@
 """Synthetic host inventory, allocation and deployment bundle regression tests."""
 import copy
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -417,13 +418,32 @@ class InventoryTests(unittest.TestCase):
         with self.fixture_files():
             target=self.bundle()
             meta=self.rom_meta()
-            g.seal_rom(target,meta,guard,lambda:None)
+            g.seal_rom(target,meta,guard,lambda:None,hashlib.sha256(b"\0"*g.ROM_BYTES).hexdigest())
             receipt=target/"ROM.sha256"
             self.assertEqual(receipt.read_text(),g.rom_digest(meta,guard))
             self.assertEqual(stat.S_IMODE(receipt.stat().st_mode),0o600)
             self.assertFalse((target/".seal-pending").exists())
             with self.assertRaisesRegex(g.Refuse,"already sealed"):
-                g.seal_rom(target,meta,guard,lambda:None)
+                g.seal_rom(target,meta,guard,lambda:None,hashlib.sha256(b"\0"*g.ROM_BYTES).hexdigest())
+
+    def test_seal_refuses_unreviewed_digest_before_marker(self):
+        with self.fixture_files():
+            target=self.bundle()
+            meta=self.rom_meta()
+            for digest in ("0"*64, "invalid", None):
+                with self.subTest(digest=digest), self.assertRaises(g.Refuse):
+                    g.seal_rom(target,meta,guard,lambda:None,digest)
+                self.assertFalse((target/".seal-pending").exists())
+                self.assertFalse((target/"ROM.sha256").exists())
+
+    def test_seal_cli_digest_required_and_only_for_seal(self):
+        with patch.object(g.os,"geteuid",return_value=0), \
+             patch.object(g,"locked_companions",side_effect=AssertionError("must refuse before locking")):
+            for args in (["--seal-rom","/unused"],
+                         ["--seal-rom","/unused","--rom-sha256","bad"],
+                         ["--verify-bundle","/unused","--rom-sha256","0"*64]):
+                with self.subTest(args=args), self.assertRaisesRegex(g.Refuse,"--rom-sha256"):
+                    g.main(["--vmid","1003",*args])
 
     def test_seal_rom_drift_leaves_pending(self):
         with self.fixture_files():
@@ -433,7 +453,7 @@ class InventoryTests(unittest.TestCase):
                 if (target/"ROM.sha256").exists():
                     Path(meta["rom"]).write_bytes(b"\1"*g.ROM_BYTES)
             with self.assertRaisesRegex(g.Refuse,"changed during sealing"):
-                g.seal_rom(target,meta,guard,drift)
+                g.seal_rom(target,meta,guard,drift,hashlib.sha256(b"\0"*g.ROM_BYTES).hexdigest())
             self.assertTrue((target/".seal-pending").exists())
             with self.assertRaisesRegex(g.Refuse,"incomplete ROM seal"):
                 self.verify(target)
@@ -452,7 +472,7 @@ class InventoryTests(unittest.TestCase):
                 real_sync(path)
             with patch.object(g,"sync_dir",side_effect=fail_once):
                 with self.assertRaisesRegex(OSError,"seal fsync"):
-                    g.seal_rom(target,meta,guard,lambda:None)
+                    g.seal_rom(target,meta,guard,lambda:None,hashlib.sha256(b"\0"*g.ROM_BYTES).hexdigest())
             self.assertTrue(failed)
             self.assertTrue((target/".seal-pending").exists())
             with self.assertRaises(g.Refuse):
