@@ -15,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MINIMUM = {
     "test_ci_gate": 6,
-    "test_acs_policy": 34,
+    "test_acs_policy": 39,
     "test_bar_recovery": 57,
     "test_gen_vm_args": 36,
     "test_guest_identity": 35,
