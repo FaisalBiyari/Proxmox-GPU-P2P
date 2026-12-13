@@ -24,8 +24,9 @@ revision; see [../COMPATIBILITY.md](../COMPATIBILITY.md).
 
 4. **Raw P2P numerical validation** (guest)
    Follow [42-raw-p2p.md](42-raw-p2p.md). Build with `hipcc -std=c++17 -O2 scripts/peer3.cu -o peer3`;
-   run `./peer3 --devices N` (replace N with the exact expected count).
-   Require exit 0, final `PEER3: PASS`, and full directed-matrix counts for
+   use the manifest-bound `peer3-run.py` invocation with the reviewed host
+   digest and exact binary digest. Require exit 0, `PEER3 EVIDENCE PASS`,
+   fresh v2 receipt, final `PEER3: PASS`, and full directed-matrix counts for
    HIP peer-copy, kernel stores and kernel loads. Every trial must report
    `wrong=0`, including source preservation and guard checks. Compare PCI
    identities with the guest bundle. Evaluate bandwidth separately against
