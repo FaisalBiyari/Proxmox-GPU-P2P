@@ -187,7 +187,31 @@ void timing() {
     rejects([]{summarize({});},"missing");
 }
 
+void cleanup_order_and_failures() {
+    // Exercise the production cleanup gate, not a separate mock algorithm.
+    for (int failed = -1; failed < 8; ++failed) {
+        std::vector<int> calls;
+        auto op = [&](int i) { calls.push_back(i); return i != failed; };
+        const bool ok = cleanup_pair(false,
+            [&]{return op(0);}, [&]{return op(1);},
+            [&]{return op(2);}, [&]{return op(3);},
+            [&]{return op(4);}, [&]{return op(5);},
+            [&]{return op(6);}, [&]{return op(7);});
+        assert(ok == (failed == -1));
+        const int last = failed < 0 ? 7 : std::max(1, failed);
+        assert(calls.size() == static_cast<std::size_t>(last + 1));
+        for (int i = 0; i <= last; ++i) assert(calls[i] == i);
+    }
+    // Even successful drains do not erase an earlier uncertain HIP error.
+    std::vector<int> calls;
+    assert(!cleanup_pair(true,
+        [&]{calls.push_back(0);return true;},
+        [&]{calls.push_back(1);return true;},
+        [&]{calls.push_back(2);return true;}));
+    assert((calls == std::vector<int>{0,1}));
+}
+
 int main() {
-    cli();patterns();good_matrix();preflight();faults();chunk_tail();timing();
-    std::cout<<"PEER3 CPU CONTRACT: PASS (7 test groups, 11 injected fault modes)\n";
+    cli();patterns();good_matrix();preflight();faults();chunk_tail();timing();cleanup_order_and_failures();
+    std::cout<<"PEER3 CPU CONTRACT: PASS (8 test groups, 11 transfer fault modes, 9 cleanup refusal cases)\n";
 }
