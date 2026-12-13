@@ -55,7 +55,9 @@ slower or unavailable. Do not widen the scope to unrelated hardware.
 --gpus selects the entire owner set(s) containing the requested configured
 GPU BDFs. The guard scopes its call to the starting VM's set; a different
 disjoint set may keep running. Apply/restore require selected owners stopped
-and no QEMU PID file. Do not race manual operations against starts, hotplug,
+and no QEMU PID file (including a dangling symlink). The selected owners
+are rechecked before every forward register operation, after readback,
+and before each rollback write. Do not race manual operations against starts, hotplug,
 rescans, configuration changes or other register writers. The ACS lock
 serializes ACS operations, not arbitrary QEMU or administrator activity.
 All affected devices must be idle and under the registered owner's control.
@@ -74,10 +76,13 @@ Only the two-byte ACS control word on approved PCI-to-PCI bridges is
 written; no endpoint configuration writes, resets, driver unbinds or
 rescans. Writes and final values are read back. The root-only per-boot
 journal /run/proxmox-gpu-p2p/acs-state.json saves the first observed control
-values before changes, not assumed firmware defaults. A failure attempts
-rollback of all attempted writes, including partial writes. If rollback
-fails, keep affected VMs stopped, preserve the journal and investigate
-offline with console access.
+values before changes, not assumed firmware defaults. The journal reader
+requires a bounded private 0600 record, unique JSON keys and strict
+version/bridge metadata. A failure attempts rollback of attempted writes,
+including partial writes, only while all selected owners are confirmed
+stopped. Late activity or a failed rollback operation stops further
+writes; retain the full journal and investigate offline with console
+access. Do not assume the previous policy was restored.
 
 ## Restore
 
