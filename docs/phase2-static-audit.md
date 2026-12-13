@@ -161,8 +161,34 @@ shared gate under UBSan (normal order, eight failure positions, previous
 runtime uncertainty). The actual HIP translation unit must still compile
 in CI; runtime recovery is not established by these CPU fixtures.
 
-vLLM credential/readiness, additional HIP evidence and lifecycle
-interlocks and further source review remain open.
+### Batch 4: vLLM serving security (part C)
+
+The local readiness checker requires the independently recorded
+SERVING_IDENTITY (boot ID, PID, start ticks) emitted before foreground
+exec. It checks the dedicated UID, network namespace and exact accepted
+TCP socket inode in the expected process before every HTTP request;
+no automatic reconnect is permitted after verification. It refuses
+ambiguous process identity, duplicate/nonfinite JSON and unrelated
+socket ownership. Real local HTTP fixtures exercise positive and
+negative paths without vLLM or GPUs. This is not cryptographic peer
+identity or proof against root/the serving UID, and the actual vLLM
+HTTP process architecture remains to be qualified.
+
+The wrapper checks canonical trusted venv and executable paths before
+activation. The bounded model tree scan refuses symlinks, foreign
+ownership/write access, special files and empty weights. Loader injection
+overrides are refused, inherited PYTHON* overrides are stripped for the
+child, and structural paths/key are rechecked after preflight. This does
+not replace independent package/model hash review or protect against
+trusted code already executed. Materialize reviewed cache-linked model
+files if needed. Preserve the existing TP4, RCCL, dtype, context length,
+GPU-memory and HTTP port settings, as well as reviewed ROCm tuning.
+
+Fourteen new Python cases raise the mandatory total to 342 (319 ordinary,
+23 root). Check the final candidate CI results; this count alone is not
+execution evidence. Additional HIP evidence, host recovery/lifecycle
+interlocks, durability fault injection and further source review remain
+open.
 
 ## Migration and constraints
 
