@@ -4,7 +4,6 @@
 import argparse
 import contextlib
 import fcntl
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 
 PCI = Path("/sys/bus/pci/devices")
 STATE = Path("/run/proxmox-gpu-p2p")
@@ -277,7 +277,16 @@ def stopped(vm):
     r = subprocess.run(["/usr/sbin/qm", "status", vm], check=True, capture_output=True,
                        text=True, timeout=15, env={**os.environ, "LC_ALL": "C"})
     require(r.stdout.strip() == "status: stopped", f"VM {vm}: not confirmed stopped")
-    require(not (PID_DIR / (vm + ".pid")).exists(), f"VM {vm}: QEMU PID file exists")
+    pidfile = PID_DIR / (vm + ".pid")
+    require(not pidfile.exists() and not pidfile.is_symlink(), f"VM {vm}: QEMU PID file exists")
+
+
+def unique_json(items):
+    result = {}
+    for key, value in items:
+        require(key not in result, "duplicate ACS journal JSON key")
+        result[key] = value
+    return result
 
 
 class Journal:
@@ -289,10 +298,20 @@ class Journal:
         except FileNotFoundError:
             self.records = {}
         else:
-            with os.fdopen(fd) as f:
-                payload = json.load(f)
-            require(isinstance(payload, dict) and payload.get("version") == 1 and
-                    payload.get("boot_id") == boot_id and isinstance(payload.get("bridges"), dict),
+            with os.fdopen(fd, "rb") as f:
+                info = os.fstat(f.fileno())
+                require(stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 4 * 1024 * 1024,
+                        "ACS journal must be a bounded private record")
+                raw = f.read(4 * 1024 * 1024 + 1)
+                final = os.fstat(f.fileno())
+                require(len(raw) == info.st_size and
+                        (info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                        (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
+                        "ACS journal changed while reading")
+                payload = json.loads(raw, object_pairs_hook=unique_json)
+            require(isinstance(payload, dict) and set(payload) == {"version", "boot_id", "bridges"}
+                    and type(payload["version"]) is int and payload["version"] == 1
+                    and payload["boot_id"] == boot_id and isinstance(payload["bridges"], dict),
                     "invalid recovery journal or boot ID; stop for offline recovery")
             self.records = payload["bridges"]
 
@@ -331,14 +350,17 @@ def locked_state(directory=STATE):
 
 
 def execute(ios, owners, journal, mode, check_stopped=stopped):
+    require(mode in ("apply", "restore", "check", "dry-run"), "invalid ACS operation")
     changes, baseline = [], dict(journal.records)
     for bdf, io in sorted(ios.items()):
         require(io.acs is not None, f"{bdf}: approved bridge has no ACS capability")
         offset, cap, _ = io.acs
         current = io.read()
         record = baseline.get(bdf)
-        if record is not None:
-            require(isinstance(record, dict) and record.get("identity") == io.identity and
+        if bdf in baseline:
+            require(isinstance(record, dict) and set(record) == {"identity", "offset", "cap", "owner", "original"}
+                    and record.get("identity") == io.identity and
+                    type(record.get("offset")) is int and type(record.get("cap")) is int and
                     record.get("offset") == offset and record.get("cap") == cap and
                     record.get("owner") == owners[bdf] and type(record.get("original")) is int
                     and 0 <= record["original"] < 0xffff,
@@ -363,14 +385,17 @@ def execute(ios, owners, journal, mode, check_stopped=stopped):
         return
     if mode == "dry-run":
         return
-    for vm in sorted(set(owners.values())):
-        check_stopped(vm)
+    def check_owners():
+        for vm in sorted(set(owners.values())):
+            check_stopped(vm)
+    check_owners()
     if mode == "apply":
         journal.records = baseline
         journal.save()
     attempted = []
     try:
         for io, before, after in changes:
+            check_owners()
             if before != after:
                 attempted.append((io, before, after))
                 io.write(before, after)
@@ -378,10 +403,14 @@ def execute(ios, owners, journal, mode, check_stopped=stopped):
                 require(io.read() == before, f"{io.bdf}: unexpected control change")
         for io, _, after in changes:
             require(io.read() == after, f"{io.bdf}: final readback mismatch")
+        check_owners()
     except (Exception, KeyboardInterrupt) as exc:
         failures = []
         for io, before, after in reversed(attempted):
             try:
+                # A late active owner is not permission to write more ACS
+                # bits. Retain the baseline for offline review instead.
+                check_owners()
                 current = io.read()
                 mask = io.acs[1] & MASK
                 # Preserve unrelated bits; a third-party change to the managed
@@ -389,8 +418,11 @@ def execute(ios, owners, journal, mode, check_stopped=stopped):
                 require(not ((current ^ before) & mask & ~(before ^ after)),
                         f"{io.bdf}: unexpected drift during rollback")
                 io.write(current, (current & ~mask) | (before & mask))
-            except Exception as error:
+            except (Exception, KeyboardInterrupt) as error:
                 failures.append(f"{io.bdf}: {error}")
+                # Stop subsequent rollback writes on uncertain ownership or
+                # a failed register operation; retain the complete journal.
+                break
         if failures:
             raise Refuse(f"ACS failed: {exc}; rollback incomplete: {'; '.join(failures)}; "
                          "keep VMs stopped, retain journal") from exc
@@ -404,11 +436,18 @@ def execute(ios, owners, journal, mode, check_stopped=stopped):
 
 def load_guard():
     fd = safe_fd(GUARD, os.O_RDONLY)
-    os.close(fd)
-    spec = importlib.util.spec_from_file_location("gpu_p2p_guard", GUARD)
-    require(spec is not None and spec.loader is not None, "install the VM guard companion")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(0 < info.st_size <= 4 * 1024 * 1024, "invalid installed VM guard size")
+        raw = stream.read(4 * 1024 * 1024 + 1)
+        final = os.fstat(stream.fileno())
+        require(len(raw) == info.st_size and
+                (info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
+                "installed VM guard changed while reading")
+    module = types.ModuleType("gpu_p2p_guard")
+    module.__file__ = str(GUARD)
+    exec(compile(raw, str(GUARD), "exec"), module.__dict__)
     return module
 
 
