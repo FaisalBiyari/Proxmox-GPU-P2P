@@ -6,6 +6,7 @@ Recognizes communicator-bound INIT/Channel records, not arbitrary P2P text.
 No claim of physical switch routing or per-collective engine attribution.
 """
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -14,8 +15,8 @@ import re
 import stat
 import sys
 
-from rccl_validation import (check_metadata, private_dir, require, summary, valid_config,
-                             MIB, GIB)
+from rccl_validation import (check_metadata, current_boot_id, decode_json, private_dir,
+                             require, summary, valid_config, unique_json_object, MIB, GIB)
 
 MAX_LOG = 64 * MIB
 PREFIX = re.compile(r"^(?P<host>[^:\s]+):(?P<pid>\d+):\d+ \[(?P<dev>-?\d+)\] NCCL INFO (?P<msg>.*)$")
@@ -30,12 +31,7 @@ COLL_OLD = re.compile(r"^(\d+) coll channels,")
 COLL_NEW = re.compile(r"^comm:(0x[0-9a-fA-F]+), nRanks:(\d+), nNodes:(\d+), coll channels:(\d+) ")
 
 
-def no_duplicates(items):
-    d = {}
-    for k, v in items:
-        require(k not in d, f"duplicate JSON key {k}")
-        d[k] = v
-    return d
+no_duplicates = unique_json_object
 
 
 def read_file(path, maximum=MAX_LOG):
@@ -55,28 +51,31 @@ def close(a, b):
 
 
 def receipt(report):
-    require(isinstance(report, dict) and report.get("version") == 1
-            and report.get("kind") == "rocm-rccl-fp32-sum"
-            and report.get("transport") == "NOT_VERIFIED", "not an RCCL numerical receipt")
+    require(isinstance(report, dict) and set(report) == {"version", "kind", "config",
+            "ranks", "trials", "summary", "transport"}
+            and type(report["version"]) is int and report["version"] == 2
+            and report["kind"] == "rocm-rccl-fp32-sum"
+            and report["transport"] == "NOT_VERIFIED", "not a v2 RCCL numerical receipt")
     c = report["config"]
     valid_config(c)
     check_metadata(report["ranks"], c)
-    for rank in report["ranks"]:
-        require(rank.get("runtime", {}).get("hip") not in (None, "", "None"),
-                "missing ROCm identity")
     results = report["trials"]
     require(isinstance(results, list) and len(results) == c["warmup"] + c["iters"],
             "missing trial results")
+    computed = summary(results, c)
     for r in results:
         times = r["rank_seconds"]
-        require(len(times) == c["ranks"] and all(type(v) in (int, float)
+        require(isinstance(times, list) and len(times) == c["ranks"] and all(type(v) in (int, float)
                 and math.isfinite(v) and v > 0 for v in times), "invalid per-rank durations")
         elapsed = max(times)
         algo = c["size_mib"] * MIB / GIB / elapsed
         require(close(r["slowest_seconds"], elapsed) and close(r["algobw_gib_s"], algo)
                 and close(r["busbw_gib_s"], algo * 2 * (c["ranks"] - 1) / c["ranks"]),
                 "inconsistent bandwidth receipt")
-    require(summary(results, c) == report["summary"], "inconsistent numerical summary")
+    supplied = report["summary"]
+    require(isinstance(supplied, dict) and set(supplied) == set(computed)
+            and all(close(supplied[k], v) for k, v in computed.items()),
+            "inconsistent numerical summary")
     return c
 
 
@@ -90,7 +89,11 @@ def rank_log(text, meta, n):
         if match:
             require(int(match["pid"]) == meta["pid"] and match["host"] == meta["host"],
                     f"rank {rank}: foreign process/host in log")
-            messages.append(match["msg"])
+            msg = match["msg"]
+            if ("Init COMPLETE" in msg or COLL_OLD.match(msg) or COLL_NEW.match(msg)
+                    or (msg.startswith("Channel") and " via " in msg)):
+                require(int(match["dev"]) == rank, f"rank {rank}: foreign evidence device")
+            messages.append(msg)
         elif (" via " in line and "Channel" in line) or "Init COMPLETE" in line:
             raise RuntimeError(f"rank {rank}: unrecognized RCCL evidence format")
     # Exactly one communicator in this script. Never combine unrelated runs.
@@ -150,14 +153,41 @@ def connected(edges, n):
     return True
 
 
-def audit(report, logs):
+def packed_guest_bdfs(bdfs, n):
+    require(isinstance(bdfs, list) and len(bdfs) == n
+            and all(isinstance(bdf, str) and
+                    re.fullmatch(r"0000:[0-9a-f]{2}:00\.0", bdf) for bdf in bdfs),
+            "expected reviewed guest GPU BDFs")
+    values = {int(bdf.replace(":", "").replace(".", ""), 16) for bdf in bdfs}
+    require(len(values) == n and 0 not in values, "duplicate/invalid reviewed PCI identity")
+    return values
+
+
+def reviewed_bdfs(path, digest):
+    spec = importlib.util.spec_from_file_location(
+        "guest_manifest", Path(__file__).resolve().with_name("verify-identity.py"))
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    manifest = verifier.read_manifest(path, digest, verifier.compiler())
+    return [gpu["bdf"] for gpu in manifest["gpus"]]
+
+
+def check_run_context(report, directory, boot):
+    require(all(r["log_dir"] == str(directory) and r["boot_id"] == boot
+                for r in report["ranks"]), "receipt is not from this directory and guest boot")
+
+
+def audit(report, logs, expected_bdfs):
     c = receipt(report)
     n = c["ranks"]
-    require(len(logs) == n, "missing rank logs")
+    expected = packed_guest_bdfs(expected_bdfs, n)
+    require(isinstance(logs, list) and len(logs) == n, "missing rank logs")
     parsed = [rank_log(log, meta, n) for log, meta in zip(logs, report["ranks"])]
     require(len({p["comm_id"] for p in parsed}) == 1 and parsed[0]["comm_id"] != 0,
             "logs are not from the same communicator")
     require(len({p["bus"] for p in parsed}) == n, "duplicate GPU PCI identity in RCCL logs")
+    require({p["bus"] for p in parsed} == expected,
+            "RCCL GPU PCI inventory differs from reviewed guest manifest")
     require(len({p["channels"] for p in parsed}) == 1, "inconsistent channel counts")
     for p in parsed:
         for a, a_bus, b, b_bus in p["bus_edges"]:
@@ -176,15 +206,21 @@ def audit(report, logs):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--log-dir", required=True, type=Path)
+    p.add_argument("--manifest", required=True, type=Path, help="reviewed guest-expected.json")
+    p.add_argument("--sha256", required=True, help="independently recorded host manifest digest")
     args = p.parse_args(argv)
     directory = private_dir(args.log_dir)
-    report = json.loads(read_file(directory / "numerical.json", 4*MIB),
-                        object_pairs_hook=no_duplicates)
+    boot = current_boot_id()
+    report = decode_json(read_file(directory / "numerical.json", 4*MIB))
     c = receipt(report)
+    check_run_context(report, directory, boot)
+    bdfs = reviewed_bdfs(args.manifest, args.sha256)
     expected = {f"rank-{i}.log" for i in range(c["ranks"])}
     require({p.name for p in directory.glob("rank-*.log")} == expected,
             "unexpected or missing rank logs")
-    evidence = audit(report, [read_file(directory / f"rank-{i}.log") for i in range(c["ranks"])])
+    evidence = audit(report, [read_file(directory / f"rank-{i}.log") for i in range(c["ranks"])], bdfs)
+    require(current_boot_id() == boot, "guest boot identity changed during transport audit")
+    evidence.update(boot_id=boot, manifest_sha256=args.sha256)
     print("EVIDENCE " + json.dumps(evidence, sort_keys=True))
     print("RCCL TRANSPORT EVIDENCE PASS: observed communicator channels use qualified direct P2P paths")
     print("This does not prove which path each operation used or physical switch-local routing.")
