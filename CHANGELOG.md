@@ -69,6 +69,10 @@ hardware-qualified deployment. The repository remains subject to
   environments, manifest-bound pre-collective HIP PCI identity and
   RCCL v3 rank-specific transport evidence, validated guest compiler
   loading and private report durability (batch 5 part C).
+- Independent pinned Git-blob/source reconstruction and complete notice
+  verification, bounded exact firmware package reads and strict archive
+  validation, exact recovery markers and readiness publication checks
+  (batch 5 part D).
   See [static audit](docs/phase2-static-audit.md).
 - Public-source status and confidential security reporting guidance;
   a read-only, digest-verified historical evidence archive helper and

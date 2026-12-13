@@ -63,8 +63,12 @@ host-specific ROM/profile or historical release asset without review.
 
 CI builds both the inert default and a synthetic enabled profile twice
 from separate clean exports using the same toolchain and normalized
-configuration. It compares ROM hashes, checks exact source archives,
-records package/runner versions and emits a commit-bound evidence manifest.
+configuration. It compares exact 256 KiB ROM hashes, captures the exact
+package bytes, and independently reconstructs the patched source from
+every pinned upstream Git blob and the reviewed project commit. It
+compares the regenerated headers, complete notice inventory and both
+normalized configs; records package/runner versions and emits a
+commit-bound evidence manifest only after verification.
 It also tests the profile compiler and boots test images under QEMU.
 See [RELEASE.md](../RELEASE.md) for independent evidence verification and
 historical cleanup. The local host-specific build above is not the CI-only

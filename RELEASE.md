@@ -87,10 +87,20 @@ across independent runners, compilers, dates or operating systems.
 
 The source archives reconstruct the actual clean export, retain exact
 configuration/header, notices, build metadata, and applicable project
-files. The evidence verifier checks a fixed package inventory, hashes,
-matching source content, version/variant metadata, two rebuild receipts
-and expected smoke-log markers. Archive inspection rejects traversal,
-links, duplicate members and oversized contents without extracting.
+files. The evidence verifier captures bounded regular single-link files
+and hashes/parses the same bytes, validates exact 256 KiB ROM size and
+strict digest/size types, checks complete rebuild receipts and expected
+smoke-log markers. Archive inspection bounds compressed and all expanded
+tar bytes, rejects traversal, special/sparse members, links, duplicates,
+file/directory conflicts, truncated or trailing gzip/tar data without
+extracting. Before publication, independently compare each pinned
+upstream Git blob, apply the reviewed patch to a fresh export, regenerate
+the synthetic header, and compare every source member with that
+reconstruction. Project inputs must match the actual reviewed commit;
+recompute the complete notice inventory rather than trusting archive
+hashes or reported notice lines. Recheck package bytes and inventory
+around receipt publication. These checks do not authenticate a
+malicious initial verifier or other same-user/privileged writers.
 PROVENANCE.json records the run ID, attempt, project/upstream revision,
 file sizes and SHA-256, and explicitly disclaims deployment qualification
 and public distribution authorization. SHA256SUMS covers every other
@@ -106,22 +116,33 @@ not a checksum supplied by the archive itself. Inspect the ZIP member
 names before extracting into a fresh unprivileged directory; reject
 absolute/traversing paths, links, duplicates and unexpected contents.
 Check out the exact project commit separately from the downloaded
-archive. From that trusted checkout:
+archive. Obtain a separately reviewed SeaBIOS checkout at the pinned
+commit. Never run scripts from the downloaded package. From the trusted
+project checkout:
 
 ```sh
 python3 scripts/verify-rom-evidence.py verify /path/to/extracted-package \
-  --project-commit <full-reviewed-commit> --run-id <run-id> --run-attempt <attempt>
+  --project-commit <full-reviewed-commit> --run-id <run-id> --run-attempt <attempt> \
+  --upstream-tree /path/to/independently-reviewed-seabios
 (cd /path/to/extracted-package && sha256sum -c SHA256SUMS)
 ```
+
+The upstream checkout must have HEAD at
+b52ca86e094d19b58e2304417787e96b940e39c6; its committed objects, not
+mutable working tree source, supply the independent reconstruction.
+Package files must be regular, single-linked and not group/world
+writable. Keep all verification files in a private unprivileged workspace.
 
 The verifier deliberately compares archived project files with the trusted
 checkout and validates the receipt against independently supplied run
 identity. Verify the run's workflow, conclusion, actor, ref and commit
 through GitHub. The manifest and checksums are not digital signatures or
-independent build attestations. The source hashes in the inventory are
-self-reported by CI; independently reconstruct the tree from the pinned
-upstream commit and reviewed patch and rebuild in a separate environment
-before any external binary release. Do not run arbitrary archive scripts
+independent build attestations. The source hashes and build receipts are still self-reported by CI,
+but the verifier now independently reconstructs and checks the entire
+patched source against pinned Git objects and reviewed project inputs.
+The normalized config, generated build metadata and binary-to-source
+relationship still require an independent build in a separate
+environment before any external binary release. Do not run arbitrary archive scripts
 or use these test ROMs on real hardware.
 
 ## Release gate

@@ -347,9 +347,41 @@ Seven installer tests (five root), twelve RCCL cases, four guest cases,
 one guard and one ACS test raise the mandatory floor to 443 Python
 regressions (411 ordinary, 32 root). Intermediate installer and RCCL
 candidates passed 425 and 437 tests, respectively, without skips.
-Check the final exact candidate run. The final review still needs to
-reconcile residual source and evidence boundaries, then advance to
-positive-path simulated firmware qualification.
+The final run 49120840062 at b58ee29b1c4ca775ffb8b0fe792cbde7b9ffb022
+passed all eight jobs and 443 Python tests without skips.
+
+## Batch 5: final source and readiness evidence audit (part D)
+
+Firmware evidence now hashes and parses a single bounded snapshot,
+requires exact 256 KiB ROMs and typed digest records, validates strict
+gzip/tar boundaries and source inventory, and validates the complete
+candidate before writing provenance/checksums. Recheck actual package
+bytes before and after publication. The independent verifier requires a
+reviewed checkout at the pinned upstream revision and exact project
+commit; checks every upstream export against its committed Git blob;
+applies the exact reviewed patch to a fresh temporary tree; compares
+both source archives with independent reconstruction, including the
+regenerated synthetic header; and recomputes the full notice-line
+inventory. No archive code is executed. Same-toolchain paired builds
+and source comparisons are not independent build attestation or legal
+clearance. Normalized .config and build outputs still need independent
+rebuild verification.
+
+Recovery checks exact bounded private pending bytes before and after
+operations, refuses changed or missing evidence, preserves altered
+records, and attempts to restore missing interlocks. Repeat idle,
+boot/configuration and complete PCI inventory/resource validation
+before and after readiness write and pending removal, including no-op
+qualification. No new removal/rescan retry or hardware policy changes.
+Detected drift invalidates ready. Marker durability and atomic startup
+exclusion cannot be guaranteed against permanent storage failure,
+abrupt process death or noncooperating privileged writers.
+
+Eleven ROM evidence tests and five recovery tests increase the
+mandatory floor to 459 (427 ordinary, 32 root). Earlier intermediate
+candidates passed 452 and 457 Python tests. Require successful final
+qualification at the exact candidate SHA before declaring this static
+audit baseline complete; no physical qualification is implied.
 
 ## Migration and constraints
 
@@ -369,28 +401,33 @@ Keep the documented external start/configuration exclusion in effect.
 The unassigned all-zero BAR case requires a previously reviewed exact
 expected map and full recovery manifest; no inferred size is accepted.
 
-## Remaining static audit work
+## Static audit disposition and next gates
 
-Stage 1 remains open. Next review batches should address:
+The planned Stage 1 static correction batches are implemented. Closure
+is conditional on the exact final CI gate, not merely a test count.
+This is a bounded review of the existing implementation; it is not an
+exhaustive proof that all bugs or unsafe races have been eliminated.
+Known residual risks are carried into explicit later qualification gates:
 
-- Firmware positive-path register programming and end-to-end successful
-  boot using matching simulated devices (Stage 2).
-- Recovery lifecycle interlocks, partial-write and interruption coverage;
-  physical parent-bus side effects remain unqualified.
-- Further installer fault injection at filesystem durability boundaries,
-  service races and path integrity; actual PVE behavior remains unqualified.
-- Guest PCI/KFD and kernel diagnostic consistency, including evidence
-  freshness and ambiguous device mappings.
-- HIP cleanup and asynchronous error paths, collective metadata,
-  numerical contract and transport parser adversarial cases.
-- vLLM credential/readiness behavior and artifact/source trust boundaries.
+| Residual requirement | Next gate |
+| --- | --- |
+| Firmware successful matching-topology boot and independent PCI config readback | Stage 2, [simulation plan](phase3-simulated-firmware.md) |
+| Expanded malformed input, property and interrupted filesystem/PCI state coverage | Stage 3 |
+| Actual QEMU/PVE/ROCm compatibility; native async errors and performance | Stage 4 and physical Stage 8 |
+| Independently reproducible normalized config, binary and full build environment; SBOM/attestation | Stage 5 |
+| Full history, binary assets, third-party terms and public exposure review | Stage 0 administration and Stage 6 |
+| Trusted clean-room deployment and exact candidate integration | Stage 7 |
+| Physical startup, resource recovery, ACS, DMA isolation limitations, peer/collective correctness, routes and throughput | Stage 8 |
 
-Subsequent offline stages will add positive simulated firmware boots,
-property/fault tests, upstream compatibility and performance research,
-independent build reproducibility, licensing/history review, and
-clean-room candidate validation. Physical GPU correctness, switch
-routing, throughput, reset/recovery and boot qualification remain
-outstanding. The maintainer has elected to keep the repository public.
-See [COMPATIBILITY.md](../COMPATIBILITY.md), [RELEASE.md](../RELEASE.md)
-and the [Stage 0 public exposure remediation](50-public-exposure.md).
-No deployable binary or qualified hardware configuration is approved.
+The initial privileged scripts and workload environment must already be
+trusted; source and digest checks do not authenticate malicious initial
+code or protect against same-UID/root writers. Cooperative locks do not
+cover PVE's full startup/lifetime or external hardware changes. Runtime
+markers are boot-local except for installer pending. The kernel may
+block operations despite subprocess timeouts. Historical results remain
+unqualified for this revision. All of these constraints remain in force.
+
+No new binary distribution or hardware configuration is approved.
+The maintainer has elected to keep the repository public. See
+[COMPATIBILITY.md](../COMPATIBILITY.md), [RELEASE.md](../RELEASE.md)
+and [public exposure remediation](50-public-exposure.md).

@@ -94,7 +94,13 @@ device descriptors. Missing evidence from a live process refuses the
 operation. Require an active pve-cluster and actual pmxcfs mount.
 Recheck stopped status and VM inventory, boot/configuration, and the
 complete PCI plan after writing the pending attempt marker and before
-any removal. Repeat idle and full PCI checks before readiness publication.
+any removal. Compare the exact bounded private pending bytes to the
+captured per-attempt record before and after each operation. A changed
+or missing marker is a refusal; preserve altered evidence and attempt
+to restore a missing marker from the captured record. Repeat idle,
+boot/configuration and full PCI resource checks before and after the
+ready write and final pending removal. No-op apply also checks its
+complete resource snapshot at publication boundaries.
 It uses the specific parent bus's sysfs rescan attribute, not /sys/bus/pci/rescan.
 If removal fails after being attempted, it tries the same parent rescan
 once, then fails. Both failure diagnostics are preserved if that rescan
@@ -127,8 +133,11 @@ values. Any changed relevant configuration or reboot requires fresh
 qualification. The readiness reader refuses duplicate keys, changing,
 oversized or nonprivate records. Apply invalidates old readiness before
 preflight; disabled apply and installer file transactions invalidate it
-as well. A final publication/unlink sync failure attempts to restore
-pending evidence and invalidate ready. If the filesystem cannot sustain
+as well. Late drift, changed evidence, or a final publication/unlink
+sync failure attempts to restore missing pending evidence and invalidate
+ready. The marker reader uses bounded nonblocking stable descriptors
+and checks exact bytes rather than reopening and parsing arbitrary
+pending JSON. If the filesystem cannot sustain
 these operations, keep the host offline: the interlock may itself be
 unreliable. Dry-run and check never issue PCI writes or establish readiness.
 
