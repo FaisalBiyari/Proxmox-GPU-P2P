@@ -16,10 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MINIMUM = {
     "test_ci_gate": 6,
     "test_acs_policy": 34,
-    "test_bar_recovery": 39,
+    "test_bar_recovery": 57,
     "test_gen_vm_args": 36,
     "test_guest_identity": 35,
-    "test_install_host": 28,
+    "test_install_host": 34,
     "test_licensing": 6,
     "test_public_evidence": 9,
     "test_rccl_validation": 26,
@@ -32,7 +32,7 @@ MINIMUM = {
     "test_vm_guard": 37,
 }
 ROOT_PREFIX = "test_install_host.Transactions."
-ROOT_MINIMUM = 23
+ROOT_MINIMUM = 27
 
 
 def require(ok, message):
