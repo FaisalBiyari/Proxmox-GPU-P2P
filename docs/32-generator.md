@@ -4,7 +4,13 @@ The generator reads Linux PCI sysfs and the root-owned ownership
 configuration. It never writes PCI registers, rebinds drivers, changes
 ACS, edits VM configuration, or installs firmware. It creates a new
 private directory; existing bundles are never overwritten. Generation
-and ROM sealing require the selected VM stopped. Stop all affected
+and ROM sealing require the selected VM stopped. Generation, sealing and
+explicit effective-command checks acquire host then ACS locks; read-only
+verification takes only the ACS lock so the pre-start hook does not
+reacquire its existing host lock. The privileged companion loader reads
+and compiles validated root-owned regular-file descriptors, not cached
+bytecode; use the complete installed set or a reviewed root-controlled
+source tree with non-writable, non-symlinked ancestry. Stop all affected
 workloads, prevent concurrent configuration edits, PCI changes and VM
 starts, and retain console access throughout maintenance.
 
@@ -83,6 +89,17 @@ fit after their own alignment; the firmware verifies actual resources.
 | ownership.conf | Review-only ownership snapshot; never install as the live config |
 | SHA256SUMS | Hashes of the generated files |
 
+The bundle directory must be private (0700), and its members private
+regular files (0600). Keep build logs, source evidence and other files in
+a separate private location: unexpected bundle members are refused.
+Creation exclusively writes and syncs each file, checks the complete
+bytes/inventory and live configuration/boot/PCI snapshot, and publishes
+by removing a durable .bundle-pending marker. An interrupted creation
+or failed final sync leaves or attempts to restore pending. Keep the
+VM stopped, preserve the failed directory and regenerate in a new
+reviewed location. Do not delete a marker to bypass refusal. Permanent
+filesystem failures or abrupt process death can make evidence uncertain.
+
 Review these together. The ownership snapshot intentionally does not enable
 ACS or recovery. Do not commit populated host bundles to Git. The bundle
 contains no generic ROM. Host-map metadata is not a cryptographic proof
@@ -93,15 +110,26 @@ of GPU hardware identity.
 Follow [20-build-rom.md](20-build-rom.md) to build a fresh set-specific ROM
 using profile.json. Check the compiled header matches p2p-profile.h. Install
 the reviewed binary at the exact ROM path with root ownership, mode 0644,
-and retain the old image for rollback. Create the ROM digest record once:
+and retain the old image for rollback. Record the reviewed build's
+SHA-256 before installing the binary; do not obtain the expected value
+by hashing the deployed file to make it pass. Set REVIEWED_ROM_SHA256
+to the independently recorded lowercase 64-character build digest.
+Create the ROM digest record once:
 
 ```sh
 /usr/bin/python3 -I /usr/local/sbin/gen-vm-args.py --vmid <VMID> \
-  --seal-rom /etc/proxmox-gpu-p2p/<VMID>
+  --seal-rom /etc/proxmox-gpu-p2p/<VMID> \
+  --rom-sha256 "$REVIEWED_ROM_SHA256"
 ```
 
-This records the exact 256 KiB deployed image hash; it does not establish
-its source, signature or hardware qualification. Never seal a CI synthetic
+This requires the exact 256 KiB deployed image to match that independently
+reviewed build hash, checks it again around the durable seal write, and
+retains .seal-pending on detected interrupted publication where possible.
+Never resume a failed seal by deleting its marker or editing hashes;
+retain evidence and regenerate/review offline. Older complete seals retain
+the same file format: independently reconcile their digest with reviewed
+build records before reuse, or regenerate and seal anew. The digest does
+not establish source, signature or hardware qualification. Never seal a CI synthetic
 test image or an unknown binary. Keep the build report and source evidence
 with the deployment.
 
@@ -127,8 +155,11 @@ validation remain required.
 With --verify-bundle alone the generator reconstructs the exact bundle
 from live sysfs/config and compares all files, including checksums.
 --check-vm additionally checks current and pending VM configs, ROM digest,
-memory bound and log path. The pre-start hook requires this latter check
-before ACS, without qm showcmd. A stale or missing bundle, changed ROM,
+memory bound and log path. Reads are bounded, mode-checked and checked
+for metadata drift. Verification repeats the observed PCI inventory and
+checks boot/configuration and the bundle again before PASS. The pre-start
+hook requires this latter check before and after ACS, without qm showcmd,
+and supplies the same canonical configuration digest to both helpers. A stale or missing bundle, changed ROM,
 or mismatching configuration is refused. Re-generate and review offline
 if hardware/config changes; back up and move the old directory rather
 than deleting evidence or editing hashes to bypass refusal. The check
@@ -149,5 +180,8 @@ the version-2 manifest and its host-recorded digest are required; see [41-guest-
 python3 -m unittest discover -s tests -p test_gen_vm_args.py -v
 ```
 
-Tests use synthetic PCI trees, generated artifacts and mocked PVE commands.
+Tests use synthetic PCI trees, generated artifacts, mocked PVE commands,
+real isolated filesystem operations and injected write/sync failures.
+They cover companion load/lock ordering, malformed files, incomplete
+creation/sealing, reviewed build digest mismatch and late drift.
 No actual host PCI or GPU changes are performed.
