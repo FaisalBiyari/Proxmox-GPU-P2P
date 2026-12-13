@@ -244,8 +244,11 @@ sequence/batch parameters, prompt/output token counts, workload seed,
 TP, vLLM/RCCL versions and any environment overrides. Never include API
 keys, model contents or sensitive prompts in a report.
 
-Require successful startup, authentication probe, and known inference
-requests with nonempty/valid expected outputs. Compare generated tokens
+Require successful startup, the identity-bound authentication probe
+using the current launch console's independently recorded SERVING_IDENTITY,
+and known inference requests with nonempty/valid expected outputs. Record
+local process/socket ownership verification and structural path checks;
+retain the private launch/probe evidence without the API credential. Compare generated tokens
 or task results using an agreed reference and deterministic settings
 where available; do not promise bit-identical stochastic output.
 Retain independent serving communicator log review, not a single
