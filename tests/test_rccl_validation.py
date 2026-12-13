@@ -2,6 +2,7 @@
 """Offline checks for the shared collective contract and strict log evidence."""
 import argparse
 import copy
+import hashlib
 import importlib.util
 import json
 import math
@@ -259,6 +260,27 @@ class TransportTests(unittest.TestCase):
                      BDFS[:-1] + ["0000:05:20.0"]):
             with self.subTest(bdfs=bdfs), self.assertRaises(v.Refuse):
                 t.audit(report, logs, bdfs)
+
+    def test_reviewed_manifest_digest_and_parser(self):
+        spec = importlib.util.spec_from_file_location("fixture_guest", SCRIPTS / "verify-identity.py")
+        guest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest)
+        profile = json.loads((SCRIPTS.parent / "tests/fixtures/synthetic-rom-profile.json").read_text())
+        lo, size, gpus = guest.compiler().parse(profile)
+        data = {"version": 2, "vmid": "1003", "hole_start": lo, "hole_size": size,
+                "upstream_slot": 5, "gpus": [
+                    {**g, "bdf": f"0000:{g['bus']:02x}:00.0",
+                     "host_bdf": f"0000:{0x26+i*3:02x}:00.0",
+                     "subsystem_vendor": 0x1002, "subsystem_device": 0x1234}
+                    for i, g in enumerate(gpus)]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "guest-expected.json"
+            raw = json.dumps(data).encode()
+            path.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            self.assertEqual(t.reviewed_bdfs(path, digest), [g["bdf"] for g in data["gpus"]])
+            with self.assertRaises(RuntimeError):
+                t.reviewed_bdfs(path, "0"*64)
 
     def test_foreign_log_device_refused(self):
         report, logs = fixture()
