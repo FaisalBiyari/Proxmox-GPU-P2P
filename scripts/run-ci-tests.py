@@ -19,7 +19,7 @@ MINIMUM = {
     "test_bar_recovery": 57,
     "test_gen_vm_args": 55,
     "test_guest_identity": 35,
-    "test_install_host": 34,
+    "test_install_host": 41,
     "test_licensing": 6,
     "test_public_evidence": 9,
     "test_peer3_evidence": 16,
@@ -33,7 +33,7 @@ MINIMUM = {
     "test_vm_guard": 43,
 }
 ROOT_PREFIX = "test_install_host.Transactions."
-ROOT_MINIMUM = 27
+ROOT_MINIMUM = 32
 
 
 def require(ok, message):

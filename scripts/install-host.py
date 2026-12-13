@@ -9,7 +9,6 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,11 +17,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import uuid
 
 SOURCE = Path(__file__).resolve().parents[1]
 STATE = Path("/var/lib/proxmox-gpu-p2p/installer")
 RUNTIME = Path("/run/proxmox-gpu-p2p")
+HOST_LOCK = Path("/run/lock/proxmox-gpu-p2p.guard.lock")
+COMMAND_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 CONF = "/etc/gpu-p2p.conf"
 LIMIT = 4 * 1024 * 1024
 FILES = {
@@ -67,7 +69,7 @@ def exists(path):
 def safe_dir(path, create=False, private=False, sticky_lock=False):
     # Do not resolve away symlinks: every component must be a real,
     # root-owned directory with no group/other write permissions.
-    require(path.is_absolute(), "absolute directory required")
+    require(path.is_absolute() and ".." not in path.parts, "canonical absolute directory required")
     for p in reversed([path, *path.parents]):
         if create and not exists(p):
             p.mkdir(mode=0o700 if p == path and private else 0o755)
@@ -90,9 +92,10 @@ def read(path):
                 and 0 <= s.st_size <= LIMIT, f"unsafe regular file: {path}")
         raw = f.read(LIMIT + 1)
         end = os.fstat(f.fileno())
-        require(len(raw) == s.st_size and
-                (s.st_size, s.st_mtime_ns, s.st_ctime_ns) ==
-                (end.st_size, end.st_mtime_ns, end.st_ctime_ns),
+        def snapshot(info):
+            return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        require(len(raw) == s.st_size and snapshot(s) == snapshot(end),
                 f"file changed while reading: {path}")
         return raw, stat.S_IMODE(s.st_mode)
 
@@ -112,7 +115,7 @@ def write(path, raw, mode):
         with os.fdopen(fd, "wb") as f:
             os.fchown(f.fileno(), 0, 0)
             os.fchmod(f.fileno(), mode)
-            f.write(raw)
+            require(f.write(raw) == len(raw), f"short write: {path}")
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, path)
@@ -153,16 +156,61 @@ def remove(path):
 
 
 def command(argv):
-    return subprocess.run(argv, check=True, capture_output=True, text=True,
-                          timeout=60, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
-                                          "LC_ALL": "C"}).stdout
+    allowed = {"systemctl": "/usr/bin/systemctl", "findmnt": "/usr/bin/findmnt",
+               "/usr/sbin/qm": "/usr/sbin/qm"}
+    require(argv and argv[0] in allowed, "unexpected privileged installer command")
+    result = subprocess.run([allowed[argv[0]], *argv[1:]], check=True,
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                            timeout=60, env=COMMAND_ENV)
+    require(not result.stderr and len(result.stdout) <= LIMIT,
+            "unexpected or oversized installer command output; review offline")
+    return result.stdout
 
 
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+def snapshot_sources():
+    """One validated source snapshot for both execution and installation."""
+    safe_dir(SOURCE)
+    data = {}
+    for name, (relative, _) in FILES.items():
+        path = SOURCE / relative
+        safe_dir(path.parent)
+        raw, _ = read(path)
+        require(0 < len(raw) <= LIMIT, f"missing/oversized source: {relative}")
+        data[name] = raw
+    return data
+
+
+def load_module(name, destination, sources):
+    relative, _ = FILES[destination]
+    path = SOURCE / relative
+    raw = sources[destination]
+    require(isinstance(raw, bytes) and 0 < len(raw) <= LIMIT and relative.endswith(".py"),
+            "invalid captured companion")
+    mod = types.ModuleType(name)
+    mod.__file__ = str(path)
+    exec(compile(raw, str(path), "exec"), mod.__dict__)
     return mod
+
+
+def check_source_snapshot(sources):
+    require(snapshot_sources() == sources,
+            "reviewed installer source changed; stop and retain any pending transaction")
+
+
+def source_syntax(sources):
+    require(set(sources) == set(FILES), "incomplete source inventory")
+    for name, (relative, _) in FILES.items():
+        raw = sources[name]
+        require(isinstance(raw, bytes) and 0 < len(raw) <= LIMIT, f"invalid source: {relative}")
+        if relative.endswith(".py"):
+            compile(raw, relative, "exec")
+        elif relative.endswith(".sh"):
+            # Check exactly the bytes staged for install. Do not reopen the
+            # pathname or inherit BASH_ENV, ENV, loader or Python overrides.
+            result = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-n", "-s"],
+                                    input=raw, capture_output=True, check=True,
+                                    timeout=30, env=COMMAND_ENV)
+            require(not result.stderr and not result.stdout, f"shell syntax diagnostics: {relative}")
 
 
 @contextlib.contextmanager
@@ -288,6 +336,9 @@ class Store:
         require(observed == expected, "transaction predecessor does not match before snapshots")
 
     def stage(self, sources, adopt=False):
+        require(set(sources) == set(self.files) and
+                all(isinstance(v, bytes) and 0 < len(v) <= LIMIT for v in sources.values()),
+                "invalid or incomplete install source snapshot")
         require(not exists(self.pending), "pending transaction; use recover")
         previous = self.token()
         if previous:
@@ -462,30 +513,27 @@ def maintenance(guard, recovery, acs):
     # HA, scheduled jobs or external QEMU; operator must exclude them.
 
 
-def source_files(guard):
-    data = {}
-    for name, (relative, mode) in FILES.items():
-        raw = (SOURCE / relative).read_bytes()
-        require(0 < len(raw) <= LIMIT, f"missing/oversized source: {relative}")
-        if relative.endswith(".py"):
-            compile(raw, relative, "exec")
-        if relative.endswith(".sh"):
-            subprocess.run(["/bin/bash", "-n", str(SOURCE / relative)], check=True, timeout=30)
-        data[name] = raw
-    template = guard.read_config(data[CONF].decode())
+def validate_template(guard, sources):
+    template = guard.read_config(sources[CONF].decode("utf-8"))
     owners, _, _ = guard.validate_config(template)
     require(not owners and all(template.get(k) == "NO" for k in
             ("P2P_ENABLED", "ACS_TRUSTED_SINGLE_OWNER", "BAR_RESCAN_ENABLED")),
             "installer template must be inert")
-    if exists(Path(CONF)):
-        safe_dir(Path(CONF).parent)
-        raw, _ = read(Path(CONF))
-        guard.validate_config(guard.read_config(raw.decode()))
-    return data
+
+
+def validate_staged_config(store, token, guard):
+    # Validate the actual preserved/new config captured by the transaction,
+    # rather than a separate live read which may differ before staging.
+    directory, manifest = store.tx(token)
+    entry = next(e for e in manifest["entries"] if e["path"] == CONF)
+    raw, mode = read(directory / f"{entry['index']}.after")
+    require(mode == 0o600 and sha(raw) == entry["after"]["sha256"],
+            "staged configuration changed before validation")
+    guard.validate_config(guard.read_config(raw.decode("utf-8")))
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("action", choices=("status", "install", "rollback", "recover"))
     p.add_argument("--adopt-existing", action="store_true",
                    help="first install only: explicitly adopt and snapshot existing host files")
@@ -504,12 +552,18 @@ def main():
                           "pending": load_json(store.pending) if exists(store.pending) else None}))
         return
     require(args.maintenance, "explicit --maintenance confirmation required")
-    guard = load_module("installer_guard", SOURCE / "hooks/vm-guard.py")
-    acs = load_module("installer_acs", SOURCE / "scripts/gpu-p2p-acs.py")
-    recovery = load_module("installer_recovery", SOURCE / "scripts/gpu-p2p-bars-rescan.py")
     safe_dir(RUNTIME, create=True, private=True)
-    # Same lock order as recovery; manual ACS operations share the ACS lock.
-    with locked(guard.LOCK), locked(RUNTIME / "acs.lock"):
+    # No privileged companion execution before both maintenance locks.
+    # The fixed paths must agree with the captured companions.
+    with locked(HOST_LOCK), locked(RUNTIME / "acs.lock"):
+        sources = snapshot_sources()
+        source_syntax(sources)
+        guard = load_module("installer_guard", "/usr/local/sbin/gpu-p2p-vm-guard.py", sources)
+        acs = load_module("installer_acs", "/usr/local/sbin/gpu-p2p-acs.py", sources)
+        recovery = load_module("installer_recovery", "/usr/local/sbin/gpu-p2p-bars-rescan.py", sources)
+        require(guard.LOCK == HOST_LOCK and acs.STATE == recovery.STATE == RUNTIME,
+                "companion lock/runtime paths differ from installer")
+        check_source_snapshot(sources)
         maintenance(guard, recovery, acs)
         if args.action == "recover":
             marker = load_json(store.pending)
@@ -520,7 +574,11 @@ def main():
             require(not exists(store.pending), "pending transaction; recover first")
             require(not args.adopt_existing or store.token() is None,
                     "--adopt-existing is only valid before the first tracked installation")
-            token = store.stage(source_files(guard), adopt=args.adopt_existing)
+            validate_template(guard, sources)
+            token = store.stage(sources, adopt=args.adopt_existing)
+            validate_staged_config(store, token, guard)
+            check_source_snapshot(sources)
+            maintenance(guard, recovery, acs)
             store.begin(token, "install")
             phase = "after"
         else:
@@ -538,6 +596,7 @@ def main():
         # cooperating VM starts and recovery.
         invalidate_runtime_ready()
         def recheck_maintenance():
+            check_source_snapshot(sources)
             maintenance(guard, recovery, acs)
             if phase == "before":
                 no_attached_hooks(guard)

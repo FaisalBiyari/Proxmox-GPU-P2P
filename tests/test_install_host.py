@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,7 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("installer", ROOT / "scripts/install-host.py")
 i = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(i)
-guard = i.load_module("guard", ROOT / "hooks/vm-guard.py")
+# This fixture import is not the production privileged loader.
+guard_spec = importlib.util.spec_from_file_location("guard", ROOT / "hooks/vm-guard.py")
+guard = importlib.util.module_from_spec(guard_spec)
+guard_spec.loader.exec_module(guard)
 
 # Use a synthetic destination prefix. Exercise the actual file operations as
 # root in an isolated fixture; never use production absolute destinations.
@@ -75,6 +79,76 @@ class Transactions(unittest.TestCase):
         p = self.path(name)
         p.parent.mkdir(parents=True, exist_ok=True)
         i.write(p, raw, mode)
+
+    def source_fixture(self):
+        source = self.base / "source"
+        source.mkdir()
+        files = {"/tool": ("tool.py", 0o755), "/script": ("script.sh", 0o755)}
+        (source/"tool.py").write_bytes(b"VALUE = 23\n")
+        (source/"script.sh").write_bytes(b"printf '%s\\n' ok\n")
+        return source, files
+
+    def test_source_snapshot_rejects_symlink_hardlink_fifo_and_writable(self):
+        source, files = self.source_fixture()
+        path = source/"tool.py"
+        other = source/"other"
+        path.rename(other)
+        with patch.object(i,"SOURCE",source), patch.object(i,"FILES",files):
+            for make in (lambda:path.symlink_to(other), lambda:os.link(other,path),
+                         lambda:os.mkfifo(path)):
+                make()
+                with self.subTest(make=make), self.assertRaises((OSError,i.Refuse)):
+                    i.snapshot_sources()
+                path.unlink()
+            path.write_bytes(b"VALUE=23\n")
+            path.chmod(0o666)
+            with self.assertRaises(i.Refuse):
+                i.snapshot_sources()
+            path.chmod(0o600)
+            path.write_bytes(b"x"*(i.LIMIT+1))
+            with self.assertRaises(i.Refuse):
+                i.snapshot_sources()
+
+    def test_source_snapshot_compiles_exact_bytes_and_refuses_late_drift(self):
+        source, files = self.source_fixture()
+        with patch.object(i,"SOURCE",source), patch.object(i,"FILES",files):
+            snapshot = i.snapshot_sources()
+            i.source_syntax(snapshot)
+            (source/"tool.py").write_bytes(b"raise RuntimeError('reopened source')\n")
+            self.assertEqual(i.load_module("captured","/tool",snapshot).VALUE,23)
+            with self.assertRaisesRegex(i.Refuse,"source changed"):
+                i.check_source_snapshot(snapshot)
+
+    def test_staged_configuration_validated_not_second_live_read(self):
+        # Stage a valid inert config from the reviewed template.
+        valid = (ROOT/"etc/gpu-p2p.conf").read_bytes()
+        token = self.store.stage(dict(A, **{i.CONF: valid}))
+        i.validate_staged_config(self.store,token,guard)
+        # An invalid but digest-consistent stage is still not a valid config.
+        other = self.store.stage(A)
+        with self.assertRaises(guard.Refuse):
+            i.validate_staged_config(self.store,other,guard)
+        self.assertFalse(self.store.pending.exists())
+
+    def test_invalid_source_inventory_refused_before_stage(self):
+        for sources in ({},dict(A,extra=b"unknown"),dict(A,**{i.CONF:b""}),
+                        dict(A,**{i.CONF:"not bytes"})):
+            with self.subTest(sources=sources), self.assertRaises(i.Refuse):
+                self.store.stage(sources)
+            self.assertFalse(self.store.pending.exists())
+            self.assertEqual(list(self.state.iterdir()),[])
+
+    def test_source_drift_during_finish_retains_pending(self):
+        token=self.store.stage(A)
+        self.store.begin(token,"install")
+        def recheck():
+            if self.path("/usr/local/sbin/tool").exists():
+                raise i.Refuse("reviewed installer source changed")
+        with self.assertRaisesRegex(i.Refuse,"source changed"):
+            self.store.finish(token,"after",self.reload,recheck=recheck)
+        self.assertTrue(self.store.pending.exists())
+        self.assertFalse(self.path("/etc/systemd/system/unit.service").exists())
+        self.assertIsNone(self.store.token())
 
     def test_new_install_and_modes(self):
         token = self.install()
@@ -437,6 +511,31 @@ class Transactions(unittest.TestCase):
 
 
 class Maintenance(unittest.TestCase):
+    def test_shell_syntax_checks_captured_bytes_and_clean_environment(self):
+        with patch.object(i,"FILES",{"/tool":("tool.sh",0o755)}):
+            snapshot={"/tool":b"if true; then :; fi\n"}
+            with patch.object(i.subprocess,"run",return_value=subprocess.CompletedProcess([],0,b"",b"")) as run:
+                i.source_syntax(snapshot)
+                self.assertEqual(run.call_args.args[0],["/bin/bash","--noprofile","--norc","-n","-s"])
+                self.assertEqual(run.call_args.kwargs["input"],snapshot["/tool"])
+                self.assertEqual(run.call_args.kwargs["env"],i.COMMAND_ENV)
+            i.source_syntax(snapshot)
+            with self.assertRaises(subprocess.CalledProcessError):
+                i.source_syntax({"/tool":b"if true; then\n"})
+
+    def test_privileged_commands_fixed_executables_and_no_inherited_environment(self):
+        with patch.object(i.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"active\n","")) as run:
+            self.assertEqual(i.command(["systemctl","is-active","pve-cluster.service"]),"active\n")
+            self.assertEqual(run.call_args.args[0][0],"/usr/bin/systemctl")
+            self.assertEqual(run.call_args.kwargs["env"],i.COMMAND_ENV)
+            self.assertEqual(run.call_args.kwargs["stdin"],subprocess.DEVNULL)
+            with self.assertRaises(i.Refuse):
+                i.command(["/tmp/systemctl","is-active"])
+            self.assertEqual(run.call_count,1)
+        with patch.object(i.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"active\n","warning")):
+            with self.assertRaises(i.Refuse):
+                i.command(["systemctl","is-active","pve-cluster.service"])
+
     def runner(self, **overrides):
         fields = {"LoadState": "loaded", "ActiveState": "inactive",
                   "UnitFileState": "disabled", "Job": "0", "DropInPaths": "", "FragmentPath": ""}
