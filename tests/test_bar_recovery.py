@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -131,13 +132,14 @@ class FixtureTests(unittest.TestCase):
              patch.object(g, "boot_id", return_value=BOOT):
             g.require_rescan_ready(data, self.pci, self.state)
 
-    def recover(self, mode="apply", operation=None, idle=None):
+    def recover(self, mode="apply", operation=None, idle=None, recheck_config=None):
         with patch.object(g, "boot_id", return_value=BOOT), \
              patch.object(g, "rescan_directory", side_effect=lambda path: path.is_dir()), \
              patch.object(a, "safe_fd", side_effect=lambda path, flags, **kw: os.open(path, flags)):
             return r.recover(self.topology, [self.job], self.pattern, a, DATA, g,
                              state=self.state, mode=mode, bus_root=self.bus,
                              idle=idle or self.idle, operation=operation or self.operation,
+                             recheck_config=recheck_config,
                              verify=lambda f, j, p, b, root: r.verify_after(f, j, p, b, root, timeout=0))
 
     def test_assigned(self):
@@ -439,6 +441,96 @@ class FixtureTests(unittest.TestCase):
         self.assertTrue((self.state / r.PENDING).exists())
         self.assertFalse((self.state / r.READY).exists())
 
+    def test_drift_after_attempt_marker_refused_before_remove(self):
+        self.set_bar(0)
+        other = self.add(OTHER, self.parent, "0x020000", "unbound")
+        save = r.atomic_json
+
+        def after_marker(path, payload):
+            save(path, payload)
+            if path.name == r.PENDING and "active_target" in payload:
+                (other / "resource").write_text("0x1000 0x1fff 0x200\n")
+
+        with patch.object(r, "atomic_json", side_effect=after_marker):
+            with self.assertRaisesRegex(r.Refuse, "outside recovery subtree"):
+                self.recover()
+        self.assertEqual(self.operations, [])
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+
+    def test_configuration_drift_after_marker_refused(self):
+        self.set_bar(0)
+        def check():
+            if (self.state / r.PENDING).exists():
+                raise r.Refuse("configuration changed")
+        with self.assertRaisesRegex(r.Refuse, "configuration changed"):
+            self.recover(recheck_config=check)
+        self.assertEqual(self.operations, [])
+        self.assertTrue((self.state / r.PENDING).exists())
+
+    def test_late_busy_host_refuses_readiness(self):
+        self.set_bar(0)
+        def idle():
+            if self.operations:
+                raise r.Refuse("new QEMU process")
+        with self.assertRaisesRegex(r.Refuse, "new QEMU"):
+            self.recover(idle=idle)
+        self.assertEqual(len(self.operations), 1)
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+
+    def test_noop_apply_also_requires_idle(self):
+        self.recover()
+        def busy():
+            raise r.Refuse("not idle")
+        with self.assertRaisesRegex(r.Refuse, "not idle"):
+            self.recover(idle=busy)
+        self.assertEqual(self.operations, [])
+        self.assertFalse((self.state / r.READY).exists())
+
+    def test_readiness_commit_sync_failure_restores_pending(self):
+        self.set_bar(0)
+        real_sync = r.sync_dir
+        failed = False
+        def fail_once(path):
+            nonlocal failed
+            if (self.state / r.READY).exists() and not (self.state / r.PENDING).exists() and not failed:
+                failed = True
+                raise OSError("final directory sync failed")
+            real_sync(path)
+        with patch.object(r, "sync_dir", side_effect=fail_once):
+            with self.assertRaisesRegex(r.Refuse, "final directory sync failed"):
+                self.recover()
+        self.assertTrue(failed)
+        self.assertTrue((self.state / r.PENDING).exists())
+        self.assertFalse((self.state / r.READY).exists())
+        with self.assertRaises(g.Refuse):
+            self.fake_ready_check()
+
+    def test_noop_publication_context_failure_removes_ready(self):
+        def changed():
+            if (self.state / r.READY).exists():
+                raise r.Refuse("configuration changed during publication")
+        with self.assertRaisesRegex(r.Refuse, "configuration changed"):
+            self.recover(recheck_config=changed)
+        self.assertFalse((self.state / r.READY).exists())
+
+    def test_readiness_duplicate_keys_mode_and_size_refused(self):
+        ready = self.state / r.READY
+        self.recover()
+        valid = ready.read_text()
+        ready.write_text('{"boot_id":"' + BOOT + '",' + valid.lstrip()[1:])
+        with self.assertRaises(g.Refuse):
+            self.fake_ready_check()
+        ready.write_text(valid)
+        ready.chmod(0o644)
+        with self.assertRaises(g.Refuse):
+            self.fake_ready_check()
+        ready.chmod(0o600)
+        ready.write_text(valid + " " * 4096)
+        with self.assertRaises(g.Refuse):
+            self.fake_ready_check()
+
     def test_readiness_rejects_config_drift(self):
         self.recover()
         with self.assertRaises(g.Refuse):
@@ -456,6 +548,94 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaises(r.Refuse):
             self.recover()
         self.assertFalse((self.state / r.READY).exists())
+
+
+class IdleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.proc = root / "proc"
+        self.config = root / "config"
+        self.pid = root / "pid"
+        for path in (self.proc, self.config, self.pid):
+            path.mkdir()
+        (self.config / "100.conf").touch()
+        self.guard = SimpleNamespace(VM_CONFIGS=self.config, PID_DIR=self.pid,
+                                     VMID=g.VMID, QM="/usr/sbin/qm",
+                                     run=lambda argv: "status: stopped\n")
+
+    def process(self, argv=b"worker\0", executable="/usr/bin/worker"):
+        path = self.proc / "123"
+        path.mkdir()
+        (path / "cmdline").write_bytes(argv)
+        if executable is not None:
+            (path / "exe").symlink_to(executable)
+        (path / "fd").mkdir()
+        return path
+
+    def test_idle_accepts_ordinary_process_and_kernel_thread(self):
+        self.process()
+        kernel = self.proc / "456"
+        kernel.mkdir()
+        (kernel / "cmdline").write_bytes(b"")
+        (kernel / "fd").mkdir()
+        r.all_vms_stopped(self.guard, self.proc)
+
+    def test_qemu_executable_hidden_by_argv0_refused(self):
+        self.process(executable="/usr/bin/qemu-system-x86_64 (deleted)")
+        with self.assertRaisesRegex(r.Refuse, "QEMU process"):
+            r.all_vms_stopped(self.guard, self.proc)
+
+    def test_vfio_and_iommufd_descriptors_refused(self):
+        fd = self.process() / "fd/5"
+        for dest in ("/dev/vfio", "/dev/vfio/devices/vfio3", "/dev/iommu (deleted)",
+                     "anon_inode:[vfio-device]", "anon_inode:iommufd"):
+            fd.symlink_to(dest)
+            with self.subTest(dest=dest), self.assertRaisesRegex(r.Refuse, "VFIO/IOMMU"):
+                r.all_vms_stopped(self.guard, self.proc)
+            fd.unlink()
+
+    def test_incomplete_live_process_evidence_refused(self):
+        p = self.process(executable=None)
+        with self.assertRaisesRegex(r.Refuse, "cannot establish executable"):
+            r.all_vms_stopped(self.guard, self.proc)
+        (p / "exe").symlink_to("/usr/bin/worker")
+        (p / "fd").rmdir()
+        with self.assertRaisesRegex(r.Refuse, "incomplete process inspection"):
+            r.all_vms_stopped(self.guard, self.proc)
+
+    def test_local_inventory_drift_refused(self):
+        def change(argv):
+            (self.config / "101.conf").touch()
+            return "status: stopped\n"
+        self.guard.run = change
+        with self.assertRaisesRegex(r.Refuse, "inventory changed"):
+            r.all_vms_stopped(self.guard, self.proc)
+
+    def test_pid_directory_symlink_and_pid_files_refused(self):
+        (self.pid / "100.pid").touch()
+        with self.assertRaisesRegex(r.Refuse, "PID file"):
+            r.all_vms_stopped(self.guard, self.proc)
+        (self.pid / "100.pid").unlink()
+        self.pid.rmdir()
+        self.pid.symlink_to(self.config, target_is_directory=True)
+        with self.assertRaisesRegex(r.Refuse, "invalid QEMU PID directory"):
+            r.all_vms_stopped(self.guard, self.proc)
+
+    def test_recovery_requires_active_pmxcfs(self):
+        self.guard.run = lambda argv: "inactive\n"
+        with self.assertRaisesRegex(r.Refuse, "pve-cluster"):
+            r.recovery_idle(self.guard)
+        self.guard.run = lambda argv: "active\n" if argv[0].endswith("systemctl") else "ext4\n"
+        with self.assertRaisesRegex(r.Refuse, "pmxcfs"):
+            r.recovery_idle(self.guard)
+
+    def test_companion_fifo_refused_without_blocking(self):
+        path = self.config / "module.py"
+        os.mkfifo(path)
+        with self.assertRaises(r.Refuse):
+            r.load(path, "synthetic")
 
 
 if __name__ == "__main__":
