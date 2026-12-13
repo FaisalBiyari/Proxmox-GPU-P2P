@@ -325,6 +325,15 @@ def all_vms_stopped(guard, proc=Path("/proc")):
             "local VM inventory changed during idle verification")
 
 
+def recovery_idle(guard):
+    # An empty local VM directory is not evidence when pmxcfs is down.
+    require(guard.run(["/usr/bin/systemctl", "is-active", "pve-cluster.service"]).strip() == "active",
+            "pve-cluster must be active for recovery")
+    require(guard.run(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "-T", "/etc/pve"]).strip() == "fuse",
+            "expected pmxcfs FUSE mount for recovery")
+    all_vms_stopped(guard)
+
+
 def atomic_json(path, payload):
     fd, temp = tempfile.mkstemp(prefix=".rescan-", dir=path.parent)
     try:
@@ -387,7 +396,7 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
             bus_root=BUS, idle=None, operation=remove_rescan, verify=verify_after,
             recheck_config=None):
     require(mode in ("apply", "check", "dry-run"), "invalid recovery mode")
-    idle = (lambda: all_vms_stopped(guard)) if idle is None else idle
+    idle = (lambda: recovery_idle(guard)) if idle is None else idle
     guard.require_no_rescan_failure(state)
     boot = guard.boot_id()
     def recheck_context():
@@ -567,6 +576,13 @@ def locked_request(args, guard, acs):
     jobs = targets(data, owners)
     if not jobs:
         require(not args.check, "BAR recovery disabled; nothing to qualify")
+        if not args.dry_run:
+            try:
+                (STATE / READY).unlink()
+            except FileNotFoundError:
+                pass
+            else:
+                sync_dir(STATE)
         print("BAR rescan disabled; no PCI changes")
         return
     if not args.dry_run:
