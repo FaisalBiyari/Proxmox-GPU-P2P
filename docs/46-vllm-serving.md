@@ -53,7 +53,20 @@ bash examples/vllm-tp4-serve.sh --venv "$VENV" \
 ```
 
 The plan validates the selected paths, key and options without printing
-the key or initializing GPUs. It does not validate vLLM's installed CLI,
+the key or initializing GPUs. Use canonical absolute paths without
+symlinked directory components or parent traversal. The wrapper checks
+the venv directory, pyvenv.cfg, activation script, Python interpreter
+(including its bounded trusted symlink chain) and vLLM executable before
+sourcing activation. The model tree must consist of reviewed regular files
+and directories owned by the serving UID or root and not group/world
+writable; symlinks, special files and empty top-level safetensors files
+are refused. Materialize a reviewed Hugging Face cache snapshot as regular
+files if necessary; do not weaken the checks to follow cache blob links.
+The scan is bounded to 100,000 entries and 32 directory levels. This is a
+structural trust check, not a cryptographic verification of model weights,
+Python packages, executable contents or shard completeness. Independently
+review and hash the exact model/runtime before deployment. Do not modify
+them during startup or serving. It does not validate vLLM's installed CLI,
 GPU runtime or model compatibility. The actual launch checks supported
 CLI options and verifies AMD ROCm PyTorch, exactly four visible GPUs and
 availability of the RCCL backend. Verify these are the same four PCI
@@ -70,7 +83,13 @@ bash examples/vllm-tp4-serve.sh --venv "$VENV" \
 
 The wrapper uses the reviewed venv activation to retain its ROCm library
 paths and performance settings, and execs the selected interpreter and
-vLLM directly. It never falls back to a system executable. The process
+vLLM directly. LD_PRELOAD and LD_AUDIT are refused before and after
+activation. Inherited PYTHON* overrides are removed for the child
+process; user-site imports and unsafe path prepending are disabled.
+Reviewed LD_LIBRARY_PATH, GPU visibility and RCCL tuning are retained.
+Start from a trusted shell/environment: these checks cannot undo code
+already executed during shell/Python initialization or trusted activation.
+Paths and the key are checked again after runtime preflight. It never falls back to a system executable. The process
 stays in the foreground, so startup failures and exit status are visible.
 Use a reviewed guest service supervisor (e.g. a dedicated systemd service
 running as the serving user, with KillMode=control-group, Restart=no and
@@ -116,18 +135,42 @@ a locally modified vLLM build is still trusted, not sandboxed.
 
 ## Verify before allowing clients
 
-In another terminal as the serving user, once startup has completed:
+In the trusted launch console or private supervisor log, record the
+SERVING_IDENTITY value printed immediately before foreground exec. It
+contains the current Linux boot ID, PID and process start ticks; it is
+not the API key. In another terminal as the same serving user, once
+startup has completed, set SERVER_IDENTITY to that exact recorded value:
 
 ```bash
-python3 -I examples/vllm-api-check.py --api-key-file "$KEY"
+python3 -I examples/vllm-api-check.py --api-key-file "$KEY" \
+  --server-identity "$SERVER_IDENTITY"
 ```
+
+Use a fresh identity after each launch/reboot. Do not derive the expected
+identity by looking up whichever process happens to listen on the port.
+The checker validates all four Linux UIDs, boot and PID start ticks,
+and the network namespace. On each connection it inspects the exact
+reverse IPv4 TCP tuple in procfs, requires an established socket inode
+owned by the expected process, then rechecks that tuple and identity
+before sending any HTTP bytes. It never automatically reconnects after
+checking the socket. An unaccepted socket is given a bounded wait;
+missing/inaccessible procfs evidence or a different owner is a refusal.
+If the installed vLLM version delegates HTTP serving to another process,
+this foreground identity may not own the accepted socket. Treat that
+as NOT QUALIFIED; review the actual supervisor/process architecture
+before adopting a separately trusted identity protocol. Do not use a
+port-discovered PID or turn off verification to make the probe pass.
 
 Use the same explicit --port and --served-model-name if changed. This
 uses a direct HTTP connection to 127.0.0.1, no HTTP proxy or redirect,
 and checks that /v1/models returns 401 without a key, 401 with an
 incorrect key and 200 with the expected model ID using the reviewed key.
-It prints no authorization header or response body. Require exit zero
-and VLLM API CHECK PASS. A successful process launch alone is not
+It rejects duplicate/nonfinite model response JSON and prints no
+authorization header or response body. Require exit zero and VLLM API
+CHECK PASS. Socket ownership is not cryptographic peer authentication;
+a privileged actor, trusted process sharing descriptors or compromised
+serving UID is outside the trust boundary. This probe does not establish
+that subsequent client connections are authenticated to the same process. A successful process launch alone is not
 readiness; the check is not inference validation or proof of P2P.
 
 Keep the listener private. vLLM API-key authentication covers only
@@ -164,6 +207,7 @@ the matched qualified baseline. Do not start raw peer or RCCL tests
 while vLLM holds the GPUs.
 
 CI tests this launch policy and the authentication-check contract with
-synthetic fixtures. The deployed ROCm/vLLM runtime, actual endpoints,
+synthetic fixtures and real isolated IPv4 loopback HTTP connections,
+including refusal to transmit HTTP headers to an unrelated process. The deployed ROCm/vLLM runtime, actual endpoints,
 GPU communication and remote gateway policy still need physical
 qualification.
