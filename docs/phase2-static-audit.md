@@ -146,8 +146,23 @@ attestation, physical routing proof, or proof against privileged replay.
 Five guest and ten collective tests add 15 cases; the CI floors now
 require 328 Python tests (305 ordinary, 23 root). Check the actual final
 candidate run; a coverage floor alone is not a passing test result.
-HIP asynchronous cleanup, vLLM credential/readiness, other lifecycle
-interlocks and further source review remain open for subsequent batches.
+
+### Batch 4: HIP cleanup safety (part B)
+
+Either HIP stream can reference both allocations. The shared cleanup
+contract attempts both drains and refuses all destructive cleanup if
+one fails or a preceding operational HIP call left completion uncertain.
+After successful drains, release proceeds in order and stops on the first
+failure; the destructor never retries the ambiguous sequence. Partial
+construction records only successful handles/allocations and preserves
+the original exception. No change to kernels, payload, numerical oracle,
+transfer modes, or timing boundaries. CPU tests exercise the actual
+shared gate under UBSan (normal order, eight failure positions, previous
+runtime uncertainty). The actual HIP translation unit must still compile
+in CI; runtime recovery is not established by these CPU fixtures.
+
+vLLM credential/readiness, additional HIP evidence and lifecycle
+interlocks and further source review remain open.
 
 ## Migration and constraints
 
