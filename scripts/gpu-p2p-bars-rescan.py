@@ -3,12 +3,13 @@
 """Opt-in recovery of unassigned GPU BARs by one scoped PCI remove/rescan."""
 import argparse
 import contextlib
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import stat
+import types
 import tempfile
 import time
 
@@ -383,9 +384,18 @@ def verify_after(factory, target, pattern, before, bus_root=BUS, timeout=20, pau
 
 
 def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
-            bus_root=BUS, idle=None, operation=remove_rescan, verify=verify_after):
+            bus_root=BUS, idle=None, operation=remove_rescan, verify=verify_after,
+            recheck_config=None):
+    require(mode in ("apply", "check", "dry-run"), "invalid recovery mode")
     idle = (lambda: all_vms_stopped(guard)) if idle is None else idle
     guard.require_no_rescan_failure(state)
+    boot = guard.boot_id()
+    def recheck_context():
+        require(guard.boot_id() == boot, "boot identity changed during recovery")
+        if recheck_config is not None:
+            recheck_config()
+        guard.require_no_install_transaction()
+
     if mode == "apply":
         # Invalidate previous success before requalifying. A failed preflight
         # must not leave an older ready record usable by subsequent VM starts.
@@ -410,9 +420,9 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
     if mode == "dry-run":
         return
     mutate = any(missing for _, missing, _ in plans)
-    boot = guard.boot_id()
+    idle()
+    recheck_context()
     if mutate:
-        idle()
         journal = acs.Journal(state, boot)
         require(not journal.records, "restore existing ACS journal before PCI removal")
         # Snapshot all resources before the first PCI write. The expected
@@ -439,42 +449,90 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
                 # interrupted. Never discard the initial evidence.
                 atomic_json(state / PENDING, {**evidence, "active_target": job[1],
                                               "expected_before_attempt": expected_state})
+                # The durable marker write can take time. Recheck the
+                # complete pre-write plan after it, not just before it.
+                idle()
+                recheck_context()
+                topo = factory()
+                require(inventory(topo) == before, "PCI inventory changed after marking attempt")
+                require(inspect(topo, job, pattern, bus_root) == (missing, rescan),
+                        "rescan plan changed after marking attempt")
+                require_snapshot_unchanged(resource_snapshot(topo), expected_state)
                 operation(acs, topo, job[1], rescan)
                 verified = verify(factory, job, pattern, before, bus_root)
                 observed = resource_snapshot(verified)
                 require_snapshot_unchanged(observed, expected_state, job[2])
                 expected_state = observed
+            idle()
+            recheck_context()
             topo = factory()
             require(inventory(topo) == before, "PCI inventory changed during recovery")
             for job, _, _ in plans:
                 inspect(topo, job, pattern, bus_root, after=True)
             require_snapshot_unchanged(resource_snapshot(topo), expected_state)
-            atomic_json(state / READY, {"boot_id": boot, "config": guard.rescan_fingerprint(data)})
-            (state / PENDING).unlink()
-            sync_dir(state)
+            publish_ready(state, {"boot_id": boot, "config": guard.rescan_fingerprint(data)},
+                          pending=True, recheck=recheck_context)
         except (Exception, KeyboardInterrupt) as exc:
-            raise Refuse(f"recovery incomplete: {exc}; retain {state / PENDING}; "
-                         "managed VM starts blocked; recover offline") from exc
+            raise Refuse(f"recovery incomplete: {exc}; retain recovery evidence; "
+                         "managed VM starts blocked if interlock remains; recover offline") from exc
     else:
+        topo = factory()
+        require(inventory(topo) == before, "PCI inventory changed during no-op qualification")
         for job, _, _ in plans:
             inspect(topo, job, pattern, bus_root, after=True)
-        atomic_json(state / READY, {"boot_id": boot, "config": guard.rescan_fingerprint(data)})
+        publish_ready(state, {"boot_id": boot, "config": guard.rescan_fingerprint(data)},
+                      pending=False, recheck=recheck_context)
     print("BAR rescan: verified expected assignments, PCI inventory and VFIO binding")
 
 
-def load(path, name):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+def publish_ready(state, payload, *, pending, recheck):
+    # Keep the recovery interlock until the ready record is durable. If
+    # the final unlink/fsync or context recheck fails, restore the original
+    # marker where possible and invalidate ready. Never report success.
+    marker = state / PENDING
+    ready = state / READY
+    evidence = json.loads(marker.read_text()) if pending else None
     try:
-        import stat
-        s = os.fstat(fd)
-        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022,
+        recheck()
+        atomic_json(ready, payload)
+        recheck()
+        if pending:
+            marker.unlink()
+            sync_dir(state)
+    except (Exception, KeyboardInterrupt):
+        failures = []
+        if pending and not marker.exists():
+            try:
+                atomic_json(marker, evidence)
+            except (Exception, KeyboardInterrupt):
+                failures.append("pending marker could not be restored")
+        try:
+            ready.unlink(missing_ok=True)
+            sync_dir(state)
+        except (Exception, KeyboardInterrupt):
+            failures.append("readiness invalidation could not be confirmed")
+        require(not failures, "; ".join(failures) + "; keep host offline")
+        raise
+
+
+def load(path, name):
+    # Compile the exact bytes from the validated descriptor. Do not reopen
+    # a path after validation or execute a stale timestamp-based pyc.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        s = os.fstat(stream.fileno())
+        require(stat.S_ISREG(s.st_mode) and s.st_uid == 0 and s.st_nlink == 1
+                and not s.st_mode & 0o7022 and 0 < s.st_size <= 4 * 1024 * 1024,
                 f"{path}: unsafe installed module")
-    finally:
-        os.close(fd)
-    spec = importlib.util.spec_from_file_location(name, path)
-    require(spec is not None and spec.loader is not None, f"missing companion {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+        raw = stream.read(4 * 1024 * 1024 + 1)
+        final = os.fstat(stream.fileno())
+        require(len(raw) == s.st_size and
+                (s.st_size, s.st_mtime_ns, s.st_ctime_ns) ==
+                (final.st_size, final.st_mtime_ns, final.st_ctime_ns),
+                f"{path}: installed module changed while reading")
+    mod = types.ModuleType(name)
+    mod.__file__ = str(path)
+    exec(compile(raw, str(path), "exec"), mod.__dict__)
     return mod
 
 
@@ -488,25 +546,37 @@ def main(argv=None):
     args = p.parse_args(argv)
     require(os.geteuid() == 0, "root required")
     require(bool(args.port) == args.discover, "--discover requires --port; other modes use config")
-    guard, acs = load(GUARD, "gpu_p2p_guard"), load(ACS, "gpu_p2p_acs")
-    with guard.host_lock(), acs.locked_state():
+    bootstrap = load(GUARD, "gpu_p2p_guard_lock")
+    with bootstrap.host_lock():
+        # Installer may have completed while waiting for the host lock.
+        # Load the current companions only after acquiring it.
+        guard, acs = load(GUARD, "gpu_p2p_guard"), load(ACS, "gpu_p2p_acs")
+        with acs.locked_state():
+            return locked_request(args, guard, acs)
+
+
+def locked_request(args, guard, acs):
+    with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
+        data = guard.read_config(f.read())
+    owners, _, pattern = guard.validate_config(data)
+    if args.discover:
+        require(BDF.fullmatch(args.port), "invalid bridge BDF")
+        discover(acs.Topology(), args.port)
+        return
+    guard.require_no_rescan_failure(STATE)
+    jobs = targets(data, owners)
+    if not jobs:
+        require(not args.check, "BAR recovery disabled; nothing to qualify")
+        print("BAR rescan disabled; no PCI changes")
+        return
+    if not args.dry_run:
+        require(guard.enabled(data), "P2P_ENABLED=YES required for BAR recovery application/check")
+    def recheck_config():
         with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
-            data = guard.read_config(f.read())
-        owners, _, pattern = guard.validate_config(data)
-        if args.discover:
-            require(BDF.fullmatch(args.port), "invalid bridge BDF")
-            discover(acs.Topology(), args.port)
-            return
-        guard.require_no_rescan_failure(STATE)
-        jobs = targets(data, owners)
-        if not jobs:
-            require(not args.check, "BAR recovery disabled; nothing to qualify")
-            print("BAR rescan disabled; no PCI changes")
-            return
-        if not args.dry_run:
-            require(guard.enabled(data), "P2P_ENABLED=YES required for BAR recovery application/check")
-        recover(acs.Topology, jobs, pattern, acs, data, guard,
-                mode="check" if args.check else "dry-run" if args.dry_run else "apply")
+            require(guard.read_config(f.read()) == data, "configuration changed during recovery")
+    recover(acs.Topology, jobs, pattern, acs, data, guard,
+            mode="check" if args.check else "dry-run" if args.dry_run else "apply",
+            recheck_config=recheck_config)
 
 
 if __name__ == "__main__":
