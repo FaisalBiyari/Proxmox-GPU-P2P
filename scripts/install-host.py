@@ -183,7 +183,7 @@ def locked(path):
 
 def check_services(runner=command):
     for unit in UNITS:
-        output = runner(["systemctl", "show", unit, "--property=LoadState,ActiveState,UnitFileState,Job,FragmentPath,DropInPaths"])
+        output = runner(["systemctl", "show", unit, "--all", "--property=LoadState,ActiveState,UnitFileState,Job,FragmentPath,DropInPaths"])
         fields = {}
         for line in output.splitlines():
             key, sep, value = line.partition("=")
@@ -358,8 +358,10 @@ class Store:
         require(initial_head in (token, m["previous"]), "transaction head changed")
         def check_boundary(expected_head):
             recheck()
-            require(load_json(self.pending) == marker and self.token() == expected_head,
-                    "transaction marker or head changed; preserve pending marker")
+            require(load_json(self.pending) == marker,
+                    "transaction marker changed; preserve pending evidence")
+            require(self.token() == expected_head,
+                    "transaction head changed during operation; preserve pending marker")
 
         # Preflight all files before changing any of them.
         check_boundary(initial_head)
