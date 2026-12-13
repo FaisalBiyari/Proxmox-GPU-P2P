@@ -55,14 +55,14 @@ class HipPair {
 #define HIP_PAIR_CHECK(call) check_operation((call), #call)
 
     void enable(int a, int b, bool& owned) {
-        HIP_CHECK(hipSetDevice(a));
+        HIP_PAIR_CHECK(hipSetDevice(a));
         auto rc = hipDeviceEnablePeerAccess(b,0);
         if (rc == hipErrorPeerAccessAlreadyEnabled) {
             // Do not disable an existing mapping we did not create.
             (void)hipGetLastError();
             return;
         }
-        check(rc, "hipDeviceEnablePeerAccess");
+        check_operation(rc, "hipDeviceEnablePeerAccess");
         owned = true;
     }
 
@@ -108,19 +108,19 @@ public:
         try {
             enable(a_,b_,enabled_ab_);
             enable(b_,a_,enabled_ba_);
-            HIP_CHECK(hipSetDevice(a_));
+            HIP_PAIR_CHECK(hipSetDevice(a_));
             hipStream_t stream = nullptr;
             Word* allocation = nullptr;
-            HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
+            HIP_PAIR_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
             sa_ = stream;
-            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&allocation),total_*sizeof(Word)));
+            HIP_PAIR_CHECK(hipMalloc(reinterpret_cast<void**>(&allocation),total_*sizeof(Word)));
             src_ = allocation;
-            HIP_CHECK(hipSetDevice(b_));
+            HIP_PAIR_CHECK(hipSetDevice(b_));
             stream = nullptr;
             allocation = nullptr;
-            HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
+            HIP_PAIR_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
             sb_ = stream;
-            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&allocation),total_*sizeof(Word)));
+            HIP_PAIR_CHECK(hipMalloc(reinterpret_cast<void**>(&allocation),total_*sizeof(Word)));
             dst_ = allocation;
         } catch (...) {
             // Preserve the original exception even if cleanup itself throws.
@@ -208,16 +208,27 @@ struct HipBackend {
     }
 };
 
+template<std::size_t N>
+std::string printable_property(const char (&value)[N]) {
+    const auto end = std::find(value,value+N,'\0');
+    require(end != value+N && end != value, "missing or unterminated HIP property");
+    require(std::all_of(value,end,[](char c){return c>=32 && c<=126;}),
+            "nonprintable HIP device property");
+    return std::string(value,end);
+}
+
 void report_devices(const std::vector<std::string>& bdfs) {
     int runtime=0, driver=0;
     HIP_CHECK(hipRuntimeGetVersion(&runtime));
     HIP_CHECK(hipDriverGetVersion(&driver));
-    std::cout << "HIP runtime=" << runtime << " driver=" << driver << '\n';
+    require(runtime>0 && driver>0, "invalid HIP version evidence");
+    std::cout << "PEER3 EVIDENCE v2\n"
+              << "HIP runtime=" << runtime << " driver=" << driver << '\n';
     for(std::size_t i=0;i<bdfs.size();++i) {
         hipDeviceProp_t prop{};
         HIP_CHECK(hipGetDeviceProperties(&prop,static_cast<int>(i)));
-        std::cout << "GPU " << i << " pci=" << bdfs[i] << " name=" << prop.name
-                  << " arch=" << prop.gcnArchName << " VRAM_bytes=" << prop.totalGlobalMem << '\n';
+        std::cout << "GPU " << i << " pci=" << bdfs[i] << " name=" << printable_property(prop.name)
+                  << " arch=" << printable_property(prop.gcnArchName) << " VRAM_bytes=" << prop.totalGlobalMem << '\n';
     }
 }
 
