@@ -6,7 +6,6 @@ Recognizes communicator-bound INIT/Channel records, not arbitrary P2P text.
 No claim of physical switch routing or per-collective engine attribution.
 """
 import argparse
-import importlib.util
 import json
 import math
 import os
@@ -16,7 +15,8 @@ import stat
 import sys
 
 from rccl_validation import (check_metadata, current_boot_id, decode_json, private_dir,
-                             require, summary, valid_config, unique_json_object, MIB, GIB)
+                             require, summary, valid_config, unique_json_object, MIB, GIB,
+                             reviewed_manifest, manifest_identity)
 
 MAX_LOG = 64 * MIB
 PREFIX = re.compile(r"^(?P<host>[^:\s]+):(?P<pid>\d+):\d+ \[(?P<dev>-?\d+)\] NCCL INFO (?P<msg>.*)$")
@@ -42,7 +42,11 @@ def read_file(path, maximum=MAX_LOG):
                 and not s.st_mode & 0o022 and s.st_nlink == 1 and 0 < s.st_size <= maximum,
                 f"unsafe, empty or oversized file: {path}")
         data = f.read(maximum + 1)
-        require(len(data) == s.st_size, f"changed/oversized file: {path}")
+        end = os.fstat(f.fileno())
+        require(len(data) == s.st_size and
+                (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns) ==
+                (end.st_dev, end.st_ino, end.st_mode, end.st_uid, end.st_nlink, end.st_size,
+                 end.st_mtime_ns, end.st_ctime_ns), f"changed/oversized file: {path}")
     return data.decode("utf-8", errors="strict")
 
 
@@ -53,9 +57,9 @@ def close(a, b):
 def receipt(report):
     require(isinstance(report, dict) and set(report) == {"version", "kind", "config",
             "ranks", "trials", "summary", "transport"}
-            and type(report["version"]) is int and report["version"] == 2
+            and type(report["version"]) is int and report["version"] == 3
             and report["kind"] == "rocm-rccl-fp32-sum"
-            and report["transport"] == "NOT_VERIFIED", "not a v2 RCCL numerical receipt")
+            and report["transport"] == "NOT_VERIFIED", "not a v3 RCCL numerical receipt")
     c = report["config"]
     valid_config(c)
     check_metadata(report["ranks"], c)
@@ -163,24 +167,17 @@ def packed_guest_bdfs(bdfs, n):
     return values
 
 
-def reviewed_bdfs(path, digest):
-    spec = importlib.util.spec_from_file_location(
-        "guest_manifest", Path(__file__).resolve().with_name("verify-identity.py"))
-    verifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(verifier)
-    manifest = verifier.read_manifest(path, digest, verifier.compiler())
-    return [gpu["bdf"] for gpu in manifest["gpus"]]
-
-
 def check_run_context(report, directory, boot):
     require(all(r["log_dir"] == str(directory) and r["boot_id"] == boot
                 for r in report["ranks"]), "receipt is not from this directory and guest boot")
 
 
-def audit(report, logs, expected_bdfs):
+def audit(report, logs, manifest):
     c = receipt(report)
     n = c["ranks"]
-    expected = packed_guest_bdfs(expected_bdfs, n)
+    manifest_identity(manifest, n)
+    check_metadata(report["ranks"], c, manifest)
+    expected = packed_guest_bdfs(manifest["bdfs"], n)
     require(isinstance(logs, list) and len(logs) == n, "missing rank logs")
     parsed = [rank_log(log, meta, n) for log, meta in zip(logs, report["ranks"])]
     require(len({p["comm_id"] for p in parsed}) == 1 and parsed[0]["comm_id"] != 0,
@@ -188,6 +185,9 @@ def audit(report, logs, expected_bdfs):
     require(len({p["bus"] for p in parsed}) == n, "duplicate GPU PCI identity in RCCL logs")
     require({p["bus"] for p in parsed} == expected,
             "RCCL GPU PCI inventory differs from reviewed guest manifest")
+    for p, record in zip(parsed, report["ranks"]):
+        want = int(record["pci_bdf"].replace(":", "").replace(".", ""), 16)
+        require(p["bus"] == want, "RCCL rank PCI identity differs from pre-collective HIP mapping")
     require(len({p["channels"] for p in parsed}) == 1, "inconsistent channel counts")
     for p in parsed:
         for a, a_bus, b, b_bus in p["bus_edges"]:
@@ -204,7 +204,7 @@ def audit(report, logs, expected_bdfs):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--log-dir", required=True, type=Path)
     p.add_argument("--manifest", required=True, type=Path, help="reviewed guest-expected.json")
     p.add_argument("--sha256", required=True, help="independently recorded host manifest digest")
@@ -214,12 +214,13 @@ def main(argv=None):
     report = decode_json(read_file(directory / "numerical.json", 4*MIB))
     c = receipt(report)
     check_run_context(report, directory, boot)
-    bdfs = reviewed_bdfs(args.manifest, args.sha256)
+    manifest = reviewed_manifest(args.manifest, args.sha256, c["ranks"])
     expected = {f"rank-{i}.log" for i in range(c["ranks"])}
     require({p.name for p in directory.glob("rank-*.log")} == expected,
             "unexpected or missing rank logs")
-    evidence = audit(report, [read_file(directory / f"rank-{i}.log") for i in range(c["ranks"])], bdfs)
-    require(current_boot_id() == boot, "guest boot identity changed during transport audit")
+    evidence = audit(report, [read_file(directory / f"rank-{i}.log") for i in range(c["ranks"])], manifest)
+    require(current_boot_id() == boot and reviewed_manifest(args.manifest, args.sha256, c["ranks"]) == manifest,
+            "guest boot or manifest changed during transport audit")
     evidence.update(boot_id=boot, manifest_sha256=args.sha256)
     print("EVIDENCE " + json.dumps(evidence, sort_keys=True))
     print("RCCL TRANSPORT EVIDENCE PASS: observed communicator channels use qualified direct P2P paths")

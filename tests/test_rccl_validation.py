@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import subprocess
 import os
 from pathlib import Path
 import sys
@@ -23,10 +24,14 @@ spec.loader.exec_module(t)
 C = {"ranks": 4, "size_mib": 1, "iters": 2, "warmup": 1, "timeout_seconds": 30}
 BOOT = "00000000-0000-0000-0000-000000000001"
 BDFS = [f"0000:{i+2:02x}:00.0" for i in range(C["ranks"])]
+LIBRARY = {"path": "/opt/rocm/lib/libamdhip64.so.7", "major": 8, "minor": 1, "inode": 12345}
+MANIFEST = {"sha256": "1"*64, "vmid": "1003", "bdfs": BDFS}
 
 
 def metadata(c=C):
-    return [{"rank": i, "local_rank": i, "visible_count": c["ranks"],
+    bdfs = [f"0000:{i+2:02x}:00.0" for i in range(c["ranks"])]
+    return [{"rank": i, "manifest": {"sha256": "1"*64, "vmid": "1003", "bdfs": bdfs},
+             "hip_inventory": {"library": dict(LIBRARY), "bdfs": bdfs[:]}, "pci_bdf": bdfs[i], "local_rank": i, "visible_count": c["ranks"],
              "config": c, "host": "guest", "run_id": "fresh", "pid": 100+i,
              "log_dir": "/tmp/test", "boot_id": BOOT, "uuid": str(i), "device": "AMD GPU",
              "runtime": {"torch": "fixture", "hip": "fixture", "rccl": "fixture"},
@@ -40,7 +45,7 @@ def trial(i, c=C):
 
 def fixture(c=C, modern=False):
     trials = [v.trial_result(trial(i,c),i,c) for i in range(c["iters"]+c["warmup"])]
-    report = {"version": 2, "kind": "rocm-rccl-fp32-sum", "config": c,
+    report = {"version": 3, "kind": "rocm-rccl-fp32-sum", "config": c,
               "ranks": metadata(c), "trials": trials, "summary": v.summary(trials,c),
               "transport": "NOT_VERIFIED"}
     logs = []
@@ -58,7 +63,7 @@ def fixture(c=C, modern=False):
 
 
 def audit(report, logs):
-    return t.audit(report, logs, BDFS)
+    return t.audit(report, logs, MANIFEST)
 
 
 class ContractTests(unittest.TestCase):
@@ -67,7 +72,10 @@ class ContractTests(unittest.TestCase):
             v.parser().parse_args([])
         with self.assertRaises(SystemExit):
             v.parser().parse_args(["--ranks","1","--log-dir","/tmp/test"])
-        self.assertEqual(v.parser().parse_args(["--ranks","4","--log-dir","/tmp/test"]).iters,30)
+        with self.assertRaises(SystemExit):
+            v.parser().parse_args(["--ranks","4","--log-dir","/tmp/test"])
+        self.assertEqual(v.parser().parse_args(["--ranks","4","--log-dir","/tmp/test",
+                                               "--manifest","/tmp/manifest","--sha256","1"*64]).iters,30)
 
     def test_exact_integer_bound(self):
         for c in (C, dict(C,ranks=8,iters=100,warmup=10,size_mib=1024)):
@@ -132,6 +140,81 @@ class ContractTests(unittest.TestCase):
                 r[key] = value
             with self.subTest(key=key), self.assertRaises(v.Refuse):
                 v.check_metadata(data, C)
+
+    def test_hip_full_bdf_normalization(self):
+        self.assertEqual(v.canonical_bdf("00000000:AB:1F.7"),"0000:ab:1f.7")
+        for bad in ("02:00.0","00010000:02:00.0","0000:02:20.0","0000:02:00.8",
+                    "0000:02:00.0 ","0000:zz:00.0",None):
+            with self.subTest(bad=bad), self.assertRaises(v.Refuse):
+                v.canonical_bdf(bad)
+
+    def test_hip_mapping_requires_single_executable_runtime(self):
+        line = "1000-2000 r-xp 00000000 08:01 12345 /opt/rocm/lib/libamdhip64.so.7"
+        self.assertEqual(v.mapped_hip_library(line+"\n"),LIBRARY)
+        self.assertEqual(v.mapped_hip_library(line+"\n"+line.replace("r-xp","r--p")+"\n"),LIBRARY)
+        for bad in ("",line.replace("r-xp","r--p"),line+" (deleted)",
+                    line+"\n"+line.replace("12345","999"),
+                    line+"\n"+line.replace("/opt/rocm","/other")):
+            with self.subTest(bad=bad), self.assertRaises(v.Refuse):
+                v.mapped_hip_library(bad)
+
+    def test_hip_manifest_exact_set_and_ordinal_agreement(self):
+        data = metadata()
+        v.check_metadata(data,C,MANIFEST)
+        for record in data:
+            record["hip_inventory"]["bdfs"].reverse()
+            record["pci_bdf"]=record["hip_inventory"]["bdfs"][record["rank"]]
+        v.check_metadata(data,C,MANIFEST)
+        data[1]["pci_bdf"]=data[0]["pci_bdf"]
+        with self.assertRaisesRegex(v.Refuse,"PCI identity differs"):
+            v.check_metadata(data,C,MANIFEST)
+
+    def test_same_count_foreign_duplicate_and_rank_mapping_drift(self):
+        for change in (["0000:06:00.0",*BDFS[1:]], [BDFS[1],*BDFS[1:]],
+                       [BDFS[1],BDFS[0],*BDFS[2:]]):
+            data = metadata()
+            data[1]["hip_inventory"]["bdfs"]=change
+            data[1]["pci_bdf"]=change[1]
+            with self.subTest(change=change), self.assertRaises(v.Refuse):
+                v.check_metadata(data,C,MANIFEST)
+
+    def test_mismatched_reviewed_digest_refused_even_with_same_pci_set(self):
+        data=metadata()
+        for r in data:
+            r["manifest"]=dict(MANIFEST,sha256="2"*64)
+        with self.assertRaisesRegex(v.Refuse,"independently reviewed"):
+            v.check_metadata(data,C,MANIFEST)
+
+    def test_real_loaded_runtime_abi_with_cpu_stub(self):
+        # Build a tiny CPU shared object named like HIP, and load it only
+        # in an isolated child. This exercises real /proc/maps, NOLOAD,
+        # ctypes signatures and ordinal query, never a GPU runtime.
+        source = r"""
+#include <stdio.h>
+int hipGetDeviceCount(int *n) { *n=2; return 0; }
+int hipGetDevice(int *n) { *n=1; return 0; }
+int hipDeviceGetPCIBusId(char *s,int n,int i) {
+    if(i<0||i>1) return 1;
+    return snprintf(s,n,"0000:0%d:00.0",i+2)>=n;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"libamdhip64.so.7"
+            subprocess.run(["gcc","-shared","-fPIC","-x","c","-","-o",str(path)],
+                           input=source.encode(),capture_output=True,check=True,timeout=30)
+            script = """
+import ctypes, sys
+sys.path.insert(0, sys.argv[1])
+import rccl_validation as v
+lib=ctypes.CDLL(sys.argv[2])
+assert v.hip_snapshot(2,1)["bdfs"] == ["0000:02:00.0","0000:03:00.0"]
+for n, rank in ((3,1),(2,0)):
+    try: v.hip_snapshot(n,rank)
+    except v.Refuse: pass
+    else: raise AssertionError("wrong count/rank accepted")
+"""
+            subprocess.run([sys.executable,"-I","-c",script,str(SCRIPTS),str(path)],
+                           capture_output=True,check=True,timeout=30)
 
     def test_control_json_rejects_duplicates_and_nonfinite(self):
         for payload in ('{"rank":0,"rank":1}', '{"value":NaN}', '{"value":Infinity}'):
@@ -255,11 +338,11 @@ class TransportTests(unittest.TestCase):
 
     def test_manifest_inventory_mismatch_and_missing_identity(self):
         report, logs = fixture()
-        self.assertEqual(t.audit(report, logs, list(reversed(BDFS)))["ranks"], 4)
+        self.assertEqual(t.audit(report, logs, MANIFEST)["ranks"], 4)
         for bdfs in (BDFS[:-1], BDFS[:-1] + [BDFS[0]], BDFS[:-1] + ["0000:06:00.0"],
                      BDFS[:-1] + ["0000:05:20.0"]):
             with self.subTest(bdfs=bdfs), self.assertRaises(v.Refuse):
-                t.audit(report, logs, bdfs)
+                t.audit(report, logs, dict(MANIFEST,bdfs=bdfs))
 
     def test_reviewed_manifest_digest_and_parser(self):
         spec = importlib.util.spec_from_file_location("fixture_guest", SCRIPTS / "verify-identity.py")
@@ -278,9 +361,27 @@ class TransportTests(unittest.TestCase):
             raw = json.dumps(data).encode()
             path.write_bytes(raw)
             digest = hashlib.sha256(raw).hexdigest()
-            self.assertEqual(t.reviewed_bdfs(path, digest), [g["bdf"] for g in data["gpus"]])
+            expected = sorted(g["bdf"] for g in data["gpus"])
+            self.assertEqual(v.reviewed_manifest(path,digest,len(expected)),
+                             {"sha256":digest,"vmid":"1003","bdfs":expected})
             with self.assertRaises(RuntimeError):
-                t.reviewed_bdfs(path, "0"*64)
+                v.reviewed_manifest(path,"0"*64,len(expected))
+            with self.assertRaises(v.Refuse):
+                v.reviewed_manifest(path,digest,len(expected)+1)
+
+    def test_same_pci_set_wrong_rank_assignment_refused(self):
+        report,logs=fixture()
+        order=[BDFS[1],BDFS[0],*BDFS[2:]]
+        for r in report["ranks"]:
+            r["hip_inventory"]["bdfs"]=order[:]
+            r["pci_bdf"]=order[r["rank"]]
+        with self.assertRaisesRegex(v.Refuse,"pre-collective HIP mapping"):
+            audit(report,logs)
+
+    def test_transport_refuses_different_manifest_digest_same_set(self):
+        report,logs=fixture()
+        with self.assertRaisesRegex(v.Refuse,"independently reviewed"):
+            t.audit(report,logs,dict(MANIFEST,sha256="2"*64))
 
     def test_foreign_log_device_refused(self):
         report, logs = fixture()
@@ -304,7 +405,7 @@ class TransportTests(unittest.TestCase):
             bad["trials"][0][key] = value
             with self.subTest(key=key), self.assertRaises(v.Refuse):
                 audit(bad, logs)
-        for version in (1, 2.0, True):
+        for version in (1, 2, 3.0, True):
             bad = dict(report, version=version)
             with self.subTest(version=version), self.assertRaises(v.Refuse):
                 audit(bad, logs)

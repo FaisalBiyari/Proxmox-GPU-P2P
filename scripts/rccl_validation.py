@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Shared RCCL numerical contract; importable without PyTorch for offline tests."""
 import argparse
+import ctypes
+import importlib.util
 import math
 import json
 import os
@@ -15,6 +17,9 @@ MIB = 1 << 20
 GIB = 1 << 30
 CHUNK = 1 << 20  # elements; bounded temporary CPU oracle/readback chunks
 STEP = 8192
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\\.[0-7]")
+HIP_LIBRARY = re.compile(r"libamdhip64\\.so(?:\\.[0-9]+)*")
+MAPS_MAX = 8 * MIB
 VISIBILITY = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES",
               "GPU_DEVICE_ORDINAL", "HSA_OVERRIDE_GFX_VERSION")
 TUNING = ("NCCL_P2P_DISABLE", "NCCL_P2P_LEVEL", "NCCL_P2P_DIRECT_DISABLE",
@@ -42,15 +47,154 @@ def bounded(lo, hi):
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Single-node ROCm FP32 all-reduce numerical validation")
+    p = argparse.ArgumentParser(description="Single-node ROCm FP32 all-reduce numerical validation", allow_abbrev=False)
     p.add_argument("--ranks", required=True, type=bounded(2, 8))
     p.add_argument("--size-mib", default=256, type=bounded(1, 1024))
     p.add_argument("--iters", default=30, type=bounded(1, 100))
     p.add_argument("--warmup", default=5, type=bounded(0, 10))
     p.add_argument("--timeout-seconds", default=120, type=bounded(30, 600))
+    p.add_argument("--manifest", required=True, type=Path, help="reviewed guest-expected.json")
+    p.add_argument("--sha256", required=True, help="independently recorded host manifest digest")
     p.add_argument("--log-dir", required=True, type=Path,
                    help="new private directory from mktemp -d; one run only")
     return p
+
+
+def manifest_identity(value, n):
+    require(isinstance(value, dict) and set(value) == {"sha256", "vmid", "bdfs"}
+            and isinstance(value["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", value["sha256"])
+            and isinstance(value["vmid"], str) and re.fullmatch(r"[1-9][0-9]{2,8}", value["vmid"]),
+            "invalid reviewed manifest identity")
+    bdfs = value["bdfs"]
+    require(isinstance(bdfs, list) and len(bdfs) == n
+            and all(isinstance(b, str) and re.fullmatch(r"0000:[0-9a-f]{2}:00\.0", b)
+                    and b != "0000:00:00.0" for b in bdfs)
+            and len(set(bdfs)) == n and bdfs == sorted(bdfs),
+            "invalid reviewed guest PCI inventory")
+    return value
+
+
+def reviewed_manifest(path, digest, n):
+    spec = importlib.util.spec_from_file_location(
+        "rccl_guest_manifest", Path(__file__).resolve().with_name("verify-identity.py"))
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    manifest = verifier.read_manifest(path, digest, verifier.compiler())
+    return manifest_identity({"sha256": digest, "vmid": manifest["vmid"],
+                              "bdfs": sorted(g["bdf"] for g in manifest["gpus"])}, n)
+
+
+def canonical_bdf(value):
+    require(isinstance(value, str), "invalid HIP PCI identity")
+    if len(value) == 16 and value.startswith("0000"):
+        value = value[4:]
+    value = value.lower()
+    require(BDF.fullmatch(value) is not None, "invalid full HIP PCI BDF")
+    return value
+
+
+def library_identity(record):
+    require(isinstance(record, dict) and set(record) == {"path", "major", "minor", "inode"}
+            and bounded_text(record["path"], 4096)
+            and Path(record["path"]).is_absolute()
+            and str(Path(record["path"])) == record["path"]
+            and ".." not in Path(record["path"]).parts
+            and "\\" not in record["path"]
+            and HIP_LIBRARY.fullmatch(Path(record["path"]).name) is not None
+            and all(type(record[k]) is int and 0 <= record[k] < 2**64
+                    for k in ("major", "minor", "inode"))
+            and record["inode"] > 0, "invalid HIP runtime mapping")
+    return record
+
+
+def mapped_hip_library(text):
+    """Require one unambiguous, already-mapped AMD HIP DSO, never load another."""
+    require(isinstance(text, str) and len(text) <= MAPS_MAX, "oversized process maps")
+    records = {}
+    executable = set()
+    for line in text.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) != 6:
+            continue
+        address, perms, offset, dev, inode, path = parts
+        if not HIP_LIBRARY.fullmatch(Path(path.removesuffix(" (deleted)")).name):
+            continue
+        require(not path.endswith(" (deleted)") and re.fullmatch(r"[0-9a-fA-F]+:[0-9a-fA-F]+", dev)
+                and re.fullmatch(r"[0-9]+", inode), "deleted or malformed HIP runtime mapping")
+        major, minor = (int(x, 16) for x in dev.split(":"))
+        info = library_identity({"path": path, "major": major, "minor": minor, "inode": int(inode)})
+        key = (path, major, minor, info["inode"])
+        records[key] = info
+        if "x" in perms:
+            executable.add(key)
+    require(len(records) == 1 and len(executable) == 1,
+            "require exactly one already-loaded executable libamdhip64 runtime")
+    return next(iter(records.values()))
+
+
+def current_hip_library():
+    with open("/proc/self/maps", "r", encoding="utf-8", errors="strict") as f:
+        return mapped_hip_library(f.read(MAPS_MAX + 1))
+
+
+def check_mapped_file(record):
+    info = Path(record["path"]).stat()
+    require(stat.S_ISREG(info.st_mode) and
+            (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino) ==
+            (record["major"], record["minor"], record["inode"]),
+            "mapped HIP runtime file identity changed")
+
+
+def hip_snapshot(n, rank=None):
+    """Use the HIP C ABI of the runtime already resident in this process.
+
+    RTLD_NOLOAD is essential: opening a second library by SONAME could
+    enumerate a different device mapping than the PyTorch runtime.
+    """
+    require(type(n) is int and 2 <= n <= 8, "invalid HIP count")
+    require(rank is None or type(rank) is int and 0 <= rank < n, "invalid HIP rank")
+    record = current_hip_library()
+    check_mapped_file(record)
+    require(hasattr(os, "RTLD_NOLOAD"), "Linux RTLD_NOLOAD is required")
+    library = ctypes.CDLL(record["path"], mode=os.RTLD_NOLOAD | os.RTLD_LOCAL | os.RTLD_NOW)
+    for name, arguments in (("hipGetDeviceCount", [ctypes.POINTER(ctypes.c_int)]),
+                            ("hipGetDevice", [ctypes.POINTER(ctypes.c_int)]),
+                            ("hipDeviceGetPCIBusId", [ctypes.POINTER(ctypes.c_char),
+                                                     ctypes.c_int, ctypes.c_int])):
+        fn = getattr(library, name)
+        fn.argtypes = arguments
+        fn.restype = ctypes.c_int
+
+    count = ctypes.c_int(-1)
+    require(library.hipGetDeviceCount(ctypes.byref(count)) == 0 and count.value == n,
+            "HIP runtime visible count differs from reviewed rank count")
+    bdfs = []
+    for ordinal in range(n):
+        buf = ctypes.create_string_buffer(32)
+        require(library.hipDeviceGetPCIBusId(buf, len(buf), ordinal) == 0 and b"\0" in buf.raw,
+                "HIP PCI identity query failed or returned unterminated data")
+        bdfs.append(canonical_bdf(buf.value.decode("ascii", errors="strict")))
+    require(len(set(bdfs)) == n, "duplicate HIP PCI identity")
+    if rank is not None:
+        selected = ctypes.c_int(-1)
+        require(library.hipGetDevice(ctypes.byref(selected)) == 0 and selected.value == rank,
+                "HIP current device differs from rank-local PyTorch device")
+    check_mapped_file(record)
+    require(current_hip_library() == record, "HIP runtime mapping changed during enumeration")
+    return {"library": record, "bdfs": bdfs}
+
+
+def validate_hip(snapshot, manifest, n):
+    manifest_identity(manifest, n)
+    require(isinstance(snapshot, dict) and set(snapshot) == {"library", "bdfs"},
+            "invalid HIP enumeration evidence")
+    library_identity(snapshot["library"])
+    bdfs = snapshot["bdfs"]
+    require(isinstance(bdfs, list) and len(bdfs) == n and
+            all(isinstance(b, str) and BDF.fullmatch(b) for b in bdfs)
+            and len(set(bdfs)) == n and sorted(bdfs) == manifest["bdfs"],
+            "HIP PCI inventory differs from reviewed manifest")
+    return snapshot
 
 
 def launch_identity(env, n):
@@ -220,11 +364,12 @@ def gather(dist, value, n):
         return result
 
 
-def check_metadata(records, c):
+def check_metadata(records, c, expected_manifest=None):
     valid_config(c)
     n = c["ranks"]
     fields = {"rank", "local_rank", "visible_count", "config", "host", "run_id",
-              "pid", "log_dir", "uuid", "device", "runtime", "environment", "boot_id"}
+              "pid", "log_dir", "uuid", "device", "runtime", "environment", "boot_id",
+              "manifest", "hip_inventory", "pci_bdf"}
     require(isinstance(records, list) and len(records) == n
             and all(isinstance(r, dict) and set(r) == fields for r in records),
             "incomplete or unexpected rank metadata")
@@ -247,6 +392,12 @@ def check_metadata(records, c):
                 and "%" not in record["log_dir"]
                 and bounded_text(record["device"]), "invalid rank text metadata")
         valid_boot_id(record["boot_id"])
+        manifest_identity(record["manifest"], n)
+        require(expected_manifest is None or record["manifest"] == expected_manifest,
+                "rank manifest differs from independently reviewed host digest/inventory")
+        validate_hip(record["hip_inventory"], record["manifest"], n)
+        require(record["pci_bdf"] == record["hip_inventory"]["bdfs"][rank],
+                f"rank {rank}: PCI identity differs from HIP ordinal")
         runtime = record["runtime"]
         require(isinstance(runtime, dict) and set(runtime) == {"torch", "hip", "rccl"}
                 and all(bounded_text(v) and v.lower() not in ("none", "unknown")
@@ -256,7 +407,8 @@ def check_metadata(records, c):
                 and all(v is None or isinstance(v, str) and len(v) <= 4096
                         and (not v or v.isprintable()) for v in env.values()),
                 "invalid visibility/tuning metadata")
-        for key in ("host", "run_id", "log_dir", "runtime", "environment", "boot_id"):
+        for key in ("host", "run_id", "log_dir", "runtime", "environment", "boot_id",
+                    "manifest", "hip_inventory"):
             require(record[key] == reference[key], f"rank {rank}: mismatching {key}")
         pid = record["pid"]
         require(type(pid) is int and 0 < pid <= 0x7fffffff and pid not in pids,
@@ -269,8 +421,8 @@ def check_metadata(records, c):
     known = [u for u in uuids if u]
     require(not known or len(known) == n, "partial GPU UUID evidence")
     require(len(set(known)) == len(known), "duplicate visible GPU UUID")
-    # Some ROCm PyTorch builds expose no UUID. Numerical results alone do
-    # not qualify physical identity; require the manifest-bound log audit.
+    # Some ROCm PyTorch builds expose no UUID. The exact HIP PCI mapping
+    # is mandatory independently of UUID availability.
 
 
 def trial_result(records, trial, c):

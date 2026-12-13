@@ -9,7 +9,8 @@ import sys
 
 from rccl_validation import (check_metadata, config, current_boot_id, exclusive_text, gather,
                              launch_identity, parser, private_dir, require,
-                             run_trials, summary, valid_config, VISIBILITY, TUNING)
+                             run_trials, summary, valid_config, VISIBILITY, TUNING,
+                             reviewed_manifest, hip_snapshot, validate_hip)
 
 
 def main(argv=None):
@@ -17,6 +18,9 @@ def main(argv=None):
     c = config(args)
     valid_config(c)
     rank = launch_identity(os.environ, c["ranks"])
+    require(os.geteuid() != 0, "run as the dedicated unprivileged guest user")
+    os.umask(0o077)
+    manifest = reviewed_manifest(args.manifest, args.sha256, c["ranks"])
     directory = private_dir(args.log_dir)
     boot = current_boot_id()
     require(not (directory / "numerical.json").exists(), "run directory already contains a receipt")
@@ -38,8 +42,18 @@ def main(argv=None):
             "PyTorch must provide both CPU Gloo and ROCm RCCL (nccl backend)")
     require(torch.cuda.device_count() == c["ranks"], "visible GPU count differs from --ranks")
     torch.set_num_threads(1)
+    initial = validate_hip(hip_snapshot(c["ranks"]), manifest, c["ranks"])
     torch.cuda.set_device(rank)  # before any process-group creation
     require(torch.cuda.current_device() == rank, "failed to select rank-local GPU")
+    def verify_context():
+        require(current_boot_id() == boot and
+                reviewed_manifest(args.manifest, args.sha256, c["ranks"]) == manifest,
+                "guest boot or reviewed manifest changed during collective run")
+        require(torch.cuda.device_count() == c["ranks"] and torch.cuda.current_device() == rank,
+                "PyTorch GPU selection changed")
+        require(hip_snapshot(c["ranks"], rank) == initial, "HIP ordinal-to-PCI mapping changed")
+
+    verify_context()
     device = torch.device("cuda", rank)
     prop = torch.cuda.get_device_properties(device)
     run_id = os.environ.get("TORCHELASTIC_RUN_ID", "")
@@ -47,7 +61,8 @@ def main(argv=None):
     record = {"rank": rank, "local_rank": rank, "visible_count": torch.cuda.device_count(),
               "pid": os.getpid(), "host": socket.gethostname(), "run_id": run_id,
               "log_dir": str(directory), "boot_id": boot,
-              "config": c, "device": str(prop.name),
+              "config": c, "manifest": manifest, "hip_inventory": initial,
+              "pci_bdf": initial["bdfs"][rank], "device": str(prop.name),
               "uuid": str(getattr(prop, "uuid", "") or ""),
               "runtime": {"torch": str(torch.__version__), "hip": str(torch.version.hip),
                           "rccl": str(torch.cuda.nccl.version())},
@@ -59,7 +74,10 @@ def main(argv=None):
     require(dist.get_rank() == rank and dist.get_world_size() == c["ranks"],
             "distributed group disagrees with torchrun")
     metadata = gather(dist, record, c["ranks"])
-    check_metadata(metadata, c)
+    check_metadata(metadata, c, manifest)
+    verify_context()
+    # All ranks must complete their local pre-collective identity check.
+    dist.barrier()
     if rank == 0:
         print("CONFIG " + json.dumps({"config": c, "ranks": metadata}, sort_keys=True), flush=True)
     group = dist.new_group(ranks=list(range(c["ranks"])), backend="nccl", timeout=timeout)
@@ -67,14 +85,16 @@ def main(argv=None):
         results = run_trials(torch, dist, group, device, lambda: torch.cuda.synchronize(device),
                              rank, c)
     stats = summary(results, c)
-    require(current_boot_id() == boot, "guest boot identity changed during the run")
+    verify_context()
     # Normal teardown is collective and checked. On failure, propagate a
     # nonzero worker exit; torchrun must terminate peers (no retry/restart).
     dist.destroy_process_group(group)
+    verify_context()
     dist.barrier()
     dist.destroy_process_group()
     if rank == 0:
-        report = {"version": 2, "kind": "rocm-rccl-fp32-sum", "config": c,
+        verify_context()
+        report = {"version": 3, "kind": "rocm-rccl-fp32-sum", "config": c,
                   "ranks": metadata, "trials": results, "summary": stats,
                   "transport": "NOT_VERIFIED"}
         exclusive_text(directory / "numerical.json",
