@@ -70,8 +70,8 @@ per-VM firmware log, and subsequent numerical qualification evidence.
   last downstream window; it need not cover the entire high aperture.
   Bridge resource indexes are discovered rather than hardcoded.
 - KFD GPU topology has exactly the expected PCI inventory, unique gpu_id
-  and render minor per GPU, correct IDs, and matching DRM render-device
-  sysfs links. Partitioned/multiple KFD nodes on one physical PCI function
+  and render minor per GPU, canonical unsigned node IDs (no aliases),
+  correct IDs, and matching DRM render-device sysfs links. Partitioned/multiple KFD nodes on one physical PCI function
   are outside this contract. KFD enumeration is not a HIP peer-access test.
 - dmesg must succeed, without stderr, with a readable snapshot containing
   the Linux version boot-start marker and no recognized message-loss
@@ -80,9 +80,10 @@ per-VM firmware log, and subsequent numerical qualification evidence.
   retention through a reviewed guest boot configuration if necessary;
   do not clear or suppress the logs to pass. A matching signature needs
   investigation even if unrelated to P2P.
-- A second PCI/KFD snapshot and boot-ID check reject observable changes
-  during verification. This is not an atomic hardware snapshot or a
-  lifetime guarantee; prevent concurrent device changes.
+- A second PCI/KFD snapshot, final diagnostic read, nonzero boot-ID and
+  repeated legacy-BIOS checks reject observable changes and late kernel
+  errors during verification. This is not an atomic hardware snapshot or
+  a lifetime guarantee; prevent concurrent device changes.
 
 Require exit 0 and VERIFY-IDENTITY: PASS. The JSON evidence records the
 boot ID, expected/observed mapping, bridge windows, KFD/DRM associations
@@ -95,7 +96,11 @@ of all faults. Review full kernel logs as well.
 Re-run after every boot and before qualification or after any PCI/driver
 change. Compare HIP peer3 PCI BDFs and RCCL communicator PCI IDs with
 this manifest/report; neither benchmark's ordinal order alone is
-sufficient. A successful identity check does not replace raw peer tests,
+sufficient. The updated RCCL transport audit additionally requires the
+reviewed manifest digest, the original log directory and same guest boot,
+and checks the exact observed PCI set. Re-run the guest verification
+after workloads for the final hardware report. A successful identity
+check does not replace raw peer tests,
 collective numerical tests, transport evidence or hardware qualification.
 Do not continue if any gate fails.
 
