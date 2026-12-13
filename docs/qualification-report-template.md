@@ -90,8 +90,9 @@ fresh log locations. Do not conflate matching IDs with physical mapping proof.
 
 Repeat rows for every invocation, seed, set and operating mode (solo or
 concurrent). Record exact CLI, binary hash, timings, exit status and log
-references. Include per-pair and per-mode bandwidth summaries and every
-rank's collective receipts/logs in attachments.
+references. Include the manifest-bound raw v2 evidence receipts and
+matching log hashes, pre/post guest identity reports, per-pair and per-mode
+bandwidth summaries and every rank's collective receipts/logs in attachments.
 
 | Set/mode/boot | Test and parameters | Expected counts | Observed counts | Wrong/nonfinite | Exit / PASS | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
