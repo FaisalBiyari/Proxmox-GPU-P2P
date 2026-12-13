@@ -571,8 +571,7 @@ def main(argv=None):
 
 
 def locked_request(args, guard, acs):
-    with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
-        data = guard.read_config(f.read())
+    data = guard.config_snapshot(CONF)
     owners, _, pattern = guard.validate_config(data)
     if args.discover:
         require(BDF.fullmatch(args.port), "invalid bridge BDF")
@@ -594,8 +593,7 @@ def locked_request(args, guard, acs):
     if not args.dry_run:
         require(guard.enabled(data), "P2P_ENABLED=YES required for BAR recovery application/check")
     def recheck_config():
-        with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
-            require(guard.read_config(f.read()) == data, "configuration changed during recovery")
+        require(guard.config_snapshot(CONF) == data, "configuration changed during recovery")
     recover(acs.Topology, jobs, pattern, acs, data, guard,
             mode="check" if args.check else "dry-run" if args.dry_run else "apply",
             recheck_config=recheck_config)
