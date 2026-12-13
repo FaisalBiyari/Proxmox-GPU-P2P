@@ -33,6 +33,7 @@ QM = "/usr/sbin/qm"
 ACS = "/usr/local/sbin/acs-clear.sh"
 GENERATOR = "/usr/local/sbin/gen-vm-args.py"
 BUNDLES = Path("/etc/proxmox-gpu-p2p")
+CONFIG_MAX = 256 * 1024
 BDF = re.compile(r"(?:(?P<domain>[0-9a-f]{4}):)?(?P<bus>[0-9a-f]{2}):(?P<slot>[0-9a-f]{2})(?:\.(?P<func>[0-7]))?", re.I)
 VMID = re.compile(r"[1-9][0-9]{2,8}")
 
@@ -79,6 +80,32 @@ def read_config(text):
         require(len(tokens) <= 1, f"quote the value of {name}")
         data[name] = tokens[0] if tokens else ""
     return data
+
+
+def config_digest(data):
+    # Canonical parsed configuration, not a hash of whitespace/comments.
+    return hashlib.sha256(json.dumps(data, sort_keys=True,
+                                    separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def read_config_fd(fd):
+    """Consume a descriptor already approved by secure_open/safe_fd."""
+    def identity(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    with os.fdopen(fd, "rb") as f:
+        before = os.fstat(f.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and not before.st_mode & 0o7022 and 0 < before.st_size <= CONFIG_MAX,
+                "configuration must be a bounded regular file")
+        raw = f.read(CONFIG_MAX + 1)
+        require(len(raw) == before.st_size and identity(before) == identity(os.fstat(f.fileno())),
+                "configuration changed while reading")
+    return read_config(raw.decode("utf-8"))
+
+
+def config_snapshot(path=None):
+    return read_config_fd(secure_open(CONF if path is None else path, os.O_RDONLY))
 
 
 def gpu_list(value):
@@ -540,13 +567,18 @@ def require_rescan_ready(data, pci=PCI, state=RESCAN_STATE):
     require(found, "enabled BAR recovery has no expected maps")
 
 
-def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC, runner=run):
+def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC, runner=run,
+          recheck=None):
+    recheck = (lambda: None) if recheck is None else recheck
+    recheck()
+    expected_digest = config_digest(data)
     owners, slots, pattern = validate_config(data)
     current, pending = vm_refs(vmid, runner)
     if not owners:
         # An accidentally attached hook on a PCI-passthrough VM must not
         # interpret a missing ownership registry as a successful P2P check.
         require(not (current | pending), "empty GPU registry; refusing guarded PCI passthrough")
+        recheck()
         print(f"gpu-p2p-guard: VM {vmid}: no configured P2P or PCI claims; no changes")
         return
     validate_claims(vmid, current | pending, slots)
@@ -559,6 +591,7 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
             "current and pending managed PCI assignments differ; resolve them offline")
     if not current_functions:
         require(vmid not in owners.values(), f"registered VM {vmid} claims no managed GPU")
+        recheck()
         print(f"gpu-p2p-guard: VM {vmid} has no managed GPUs; no changes")
         return
     require(enabled(data), "P2P_ENABLED=YES required for managed GPU startup")
@@ -587,14 +620,21 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
     # Verify the sealed per-VM deployment bundle against the live host map
     # and both PVE config views before touching ACS. Do not invoke showcmd
     # from a hook (PVE may activate storage and acquire other resources).
+    recheck()
     verified = runner(["/usr/bin/python3", "-I", GENERATOR, "--vmid", vmid,
-                       "--verify-bundle", str(BUNDLES / vmid), "--check-vm"])
+                       "--verify-bundle", str(BUNDLES / vmid), "--check-vm",
+                       "--expected-config-sha256", expected_digest])
     if verified:
         print(verified.rstrip())
     # Do not call the fleet-wide --from-conf helper on each VM start.
-    output = runner([ACS, "--gpus", ",".join(sorted(claimed))])
+    recheck()
+    require_rescan_ready(data, pci)
+    output = runner([ACS, "--gpus", ",".join(sorted(claimed)),
+                     "--expected-config-sha256", expected_digest])
     if output:
         print(output.rstrip())
+    recheck()
+    require_rescan_ready(data, pci)
     print(f"gpu-p2p-guard: VM {vmid} PASSED: {', '.join(sorted(claimed))}")
 
 
@@ -633,8 +673,7 @@ def host_lock(path=LOCK, timeout=60):
 
 def main(argv):
     if len(argv) == 2 and argv[0] == "--validate-config":
-        with os.fdopen(secure_open(Path(argv[1]), os.O_RDONLY)) as f:
-            data = read_config(f.read())
+        data = config_snapshot(Path(argv[1]))
         owners, _, _ = validate_config(data)
         print(f"Configuration schema/ownership valid: {len(owners)} GPU(s), "
               f"{len(set(owners.values()))} owner(s), P2P_ENABLED={data.get('P2P_ENABLED', 'NO')}")
@@ -646,9 +685,13 @@ def main(argv):
     require(os.geteuid() == 0, "pre-start guard requires root")
     with host_lock():
         require_no_install_transaction()
-        with os.fdopen(secure_open(CONF, os.O_RDONLY), "r") as f:
-            data = read_config(f.read())
-        guard(argv[0], data)
+        data = config_snapshot()
+        boot = boot_id()
+        def recheck():
+            require_no_install_transaction()
+            require(config_snapshot() == data and boot_id() == boot,
+                    "configuration or boot changed during pre-start; retain any ACS journal")
+        guard(argv[0], data, recheck=recheck)
     return 0
 
 
