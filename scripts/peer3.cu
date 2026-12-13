@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
-#include <set>
 
 namespace {
 using namespace peer3;
@@ -186,6 +185,19 @@ struct HipBackend {
         HIP_CHECK(hipGetDeviceCount(&n));
         return n;
     }
+    std::vector<std::string> device_bdfs() {
+        const int n = count();
+        require(n >= 2 && n <= 8, "visible GPU count outside supported range");
+        std::vector<std::string> result;
+        for (int i=0; i<n; ++i) {
+            char bdf[32]{};
+            HIP_CHECK(hipDeviceGetPCIBusId(bdf,sizeof(bdf),i));
+            const auto end = std::find(bdf,bdf+sizeof(bdf),'\0');
+            require(end != bdf+sizeof(bdf), "unterminated HIP PCI identity");
+            result.push_back(canonical_bdf(std::string(bdf,end)));
+        }
+        return result;
+    }
     bool can_access(int a,int b) {
         int supported = 0;
         HIP_CHECK(hipDeviceCanAccessPeer(&supported,a,b));
@@ -196,19 +208,15 @@ struct HipBackend {
     }
 };
 
-void report_devices(int n) {
+void report_devices(const std::vector<std::string>& bdfs) {
     int runtime=0, driver=0;
     HIP_CHECK(hipRuntimeGetVersion(&runtime));
     HIP_CHECK(hipDriverGetVersion(&driver));
     std::cout << "HIP runtime=" << runtime << " driver=" << driver << '\n';
-    std::set<std::string> ids;
-    for(int i=0;i<n;++i) {
+    for(std::size_t i=0;i<bdfs.size();++i) {
         hipDeviceProp_t prop{};
-        char bdf[32]{};
-        HIP_CHECK(hipGetDeviceProperties(&prop,i));
-        HIP_CHECK(hipDeviceGetPCIBusId(bdf,sizeof(bdf),i));
-        require(bdf[0] && ids.insert(bdf).second,"missing or duplicate PCI identity");
-        std::cout << "GPU " << i << " pci=" << bdf << " name=" << prop.name
+        HIP_CHECK(hipGetDeviceProperties(&prop,static_cast<int>(i)));
+        std::cout << "GPU " << i << " pci=" << bdfs[i] << " name=" << prop.name
                   << " arch=" << prop.gcnArchName << " VRAM_bytes=" << prop.totalGlobalMem << '\n';
     }
 }
@@ -222,12 +230,13 @@ int main(int argc,char** argv) {
         HipBackend backend;
         const int n=backend.count();
         peer3::require(n==static_cast<int>(o.devices),"visible GPU count differs from expected count");
-        report_devices(n);
+        const auto initial=peer3::verify_bdfs(backend.device_bdfs(),o);
+        report_devices(initial);
         std::cout << "CONFIG devices=" << n << " size_MiB=" << o.size_mib
                   << " warmup=" << o.warmup << " iters=" << o.iters
                   << " seed=" << o.seed << " timing=host_enqueue_to_stream_completion"
                   << " verification=full_owner_local_CPU_readback\n" << std::flush;
-        const auto counts=peer3::run_all(backend,o,std::cout);
+        const auto counts=peer3::run_all(backend,o,std::cout,initial);
         std::cout << "PEER3: PASS pairs=" << counts.pairs
                   << " verified_transfers=" << counts.transfers
                   << " timed_transfers=" << counts.timed << " wrong=0\n" << std::flush;

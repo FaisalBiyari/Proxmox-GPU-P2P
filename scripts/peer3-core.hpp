@@ -65,6 +65,7 @@ bool cleanup_pair(bool prior_uncertainty, DrainA drain_a, DrainB drain_b,
 
 struct Options {
     unsigned devices = 0; // mandatory, not inferred from whatever HIP sees
+    std::vector<std::string> expected_bdfs;
     unsigned size_mib = 512;
     unsigned iters = 3;
     unsigned warmup = 1;
@@ -84,6 +85,69 @@ inline std::uint64_t decimal(const std::string& s, std::uint64_t max) {
     return n;
 }
 
+// Canonical full PCI addresses. HIP implementations may use uppercase
+// hex or an eight-digit domain with leading zeroes. Never truncate a
+// nonzero high domain or accept omitted domain/function components.
+inline std::string canonical_bdf(std::string s) {
+    if (s.size() == 16 && s.substr(0,4) == "0000") s.erase(0,4);
+    require(s.size() == 12 && s[4] == ':' && s[7] == ':' && s[10] == '.',
+            "invalid full PCI BDF");
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (i == 4 || i == 7 || i == 10) continue;
+        auto& c = s[i];
+        if (c >= 'A' && c <= 'F') c = static_cast<char>(c-'A'+'a');
+        require((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'),
+                "invalid PCI BDF hex digit");
+    }
+    require((s[8] == '0' || s[8] == '1') && s[11] >= '0' && s[11] <= '7',
+            "PCI slot or function outside range");
+    return s;
+}
+
+inline std::vector<std::string> distinct_bdfs(const std::vector<std::string>& addresses) {
+    std::vector<std::string> normalized;
+    for (const auto& bdf : addresses) {
+        const auto value = canonical_bdf(bdf);
+        require(std::find(normalized.begin(), normalized.end(), value) == normalized.end(),
+                "duplicate PCI identity");
+        normalized.push_back(value);
+    }
+    return normalized;
+}
+
+inline std::vector<std::string> parse_bdfs(const std::string& value) {
+    std::vector<std::string> result;
+    std::size_t start = 0;
+    do {
+        const auto comma = value.find(',',start);
+        result.push_back(canonical_bdf(value.substr(start,comma-start)));
+        require(result.size() <= 8, "too many expected PCI identities");
+        if (comma == std::string::npos) break;
+        start = comma+1;
+    } while (true);
+    return distinct_bdfs(result);
+}
+
+inline std::vector<std::string> verify_bdfs(const std::vector<std::string>& observed,
+                                            const Options& o) {
+    auto ordered = distinct_bdfs(observed);
+    auto actual = ordered;
+    auto expected = distinct_bdfs(o.expected_bdfs);
+    require(actual.size() == o.devices && expected.size() == o.devices,
+            "PCI identity count differs from expected count");
+    std::sort(actual.begin(),actual.end());
+    std::sort(expected.begin(),expected.end());
+    require(actual == expected, "HIP PCI inventory differs from reviewed expected set");
+    return ordered;
+}
+
+template<class Backend>
+void recheck_bdfs(Backend& backend, const Options& o,
+                  const std::vector<std::string>& initial) {
+    require(verify_bdfs(backend.device_bdfs(),o) == initial,
+            "HIP ordinal-to-PCI mapping changed during run");
+}
+
 inline Options parse(int argc, const char* const* argv) {
     Options o;
     if (argc == 2 && std::string(argv[1]) == "--help") {
@@ -98,6 +162,7 @@ inline Options parse(int argc, const char* const* argv) {
         require(i + 1 < argc, "missing value: " + key);
         std::string value = argv[++i];
         if (key == "--devices") o.devices = static_cast<unsigned>(decimal(value, 8));
+        else if (key == "--expected-bdfs") o.expected_bdfs = parse_bdfs(value);
         else if (key == "--size-mib") o.size_mib = static_cast<unsigned>(decimal(value, 1024));
         else if (key == "--iters") o.iters = static_cast<unsigned>(decimal(value, 10));
         else if (key == "--warmup") o.warmup = static_cast<unsigned>(decimal(value, 5));
@@ -106,12 +171,14 @@ inline Options parse(int argc, const char* const* argv) {
     }
     require(o.devices >= 2 && o.devices <= 8, "--devices must specify the expected count (2..8)");
     require(o.size_mib >= 1 && o.iters >= 1, "size and measured iterations must be positive");
+    require(o.expected_bdfs.size() == o.devices, "--expected-bdfs must specify the complete reviewed PCI set");
     return o;
 }
 
 inline void usage(std::ostream& out) {
-    out << "Usage: peer3 --devices N [--size-mib 512] [--iters 3] [--warmup 1] [--seed DECIMAL]\n"
+    out << "Usage: peer3 --devices N --expected-bdfs BDF,BDF,... [--size-mib 512] [--iters 3] [--warmup 1] [--seed DECIMAL]\n"
         << "  N: exact expected visible GPU count, 2..8\n"
+        << "  BDFs: complete independently reviewed full PCI addresses, comma-separated.\n"
         << "  size: 1..1024 MiB per payload, iterations: 1..10, warmup: 0..5\n"
         << "  Tests every ordered pair and all three modes; no skipped pairs count as PASS.\n"
         << "  Stop other GPU workloads; requires prior host/guest identity validation.\n";
@@ -258,12 +325,14 @@ void run_pair(Pair& pair, int a, int b, std::size_t words,
 }
 
 template<class Backend>
-Counts run_all(Backend& backend, const Options& o, std::ostream& out) {
+Counts run_all(Backend& backend, const Options& o, std::ostream& out,
+               const std::vector<std::string>& initial) {
     const int n = backend.count();
     require(o.devices >= 2 && o.devices <= 8 && n == static_cast<int>(o.devices),
             "visible GPU count differs from expected count");
     require(o.size_mib >= 1 && o.size_mib <= 1024 && o.iters >= 1 &&
             o.iters <= 10 && o.warmup <= 5, "invalid benchmark bounds");
+    recheck_bdfs(backend,o,initial);
     // Preflight the complete directed matrix before allocating or writing GPU memory.
     for (int a = 0; a < n; ++a)
         for (int b = 0; b < n; ++b)
@@ -275,9 +344,11 @@ Counts run_all(Backend& backend, const Options& o, std::ostream& out) {
     for (int a = 0; a < n; ++a) {
         for (int b = 0; b < n; ++b) {
             if (a == b) continue;
+            recheck_bdfs(backend,o,initial);
             auto pair = backend.open(a,b,words);
             run_pair(*pair,a,b,words,o,counts,out);
             pair->close(); // checked cleanup, before counting the pair
+            recheck_bdfs(backend,o,initial);
             ++counts.pairs;
         }
     }
