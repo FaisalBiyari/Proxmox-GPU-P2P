@@ -85,20 +85,29 @@ gpu-p2p-bars-rescan.sh --check
 
 Dry-run prints planned scope without PCI writes. If all expected BARs are
 already assigned and VFIO binding is correct, apply is a no-op on PCI and
-records verified readiness. If BAR0 is genuinely unassigned (including
+records verified readiness, but still requires the maintenance idle checks.
+If BAR0 is genuinely unassigned (including
 zero-padded sysfs values), one remove/rescan attempt per affected set is
 allowed. The tool preflights all configured targets, checks local VM status,
-QEMU processes and open VFIO/IOMMU device descriptors before any removal.
+QEMU processes (including executable symlinks), and open VFIO/IOMMU
+device descriptors. Missing evidence from a live process refuses the
+operation. Require an active pve-cluster and actual pmxcfs mount.
+Recheck stopped status and VM inventory, boot/configuration, and the
+complete PCI plan after writing the pending attempt marker and before
+any removal. Repeat idle and full PCI checks before readiness publication.
 It uses the specific parent bus's sysfs rescan attribute, not /sys/bus/pci/rescan.
 If removal fails after being attempted, it tries the same parent rescan
-once, then fails. There is no repeated remove/rescan loop or global fallback.
+once, then fails. Both failure diagnostics are preserved if that rescan
+also fails. There is no repeated remove/rescan loop or global fallback.
 
 After each attempt, verify the complete PCI inventory, device IDs,
 physical paths and every affected BAR0 address and size, and VFIO binding.
 A changed BDF, missing/extra device, persistent zero BAR, altered identity
 map, or host-driver binding fails closed. Even a successful run is not proof
-that all unrelated resource windows remained unchanged; inspect the host
-and revalidate the firmware/guest P2P mapping.
+that all unrelated resource windows remained unchanged over time. The
+software compares the complete observed resource/binding/group snapshot
+outside the affected subtree; inspect the host and revalidate the
+firmware/guest P2P mapping.
 
 ## Recovery interlock
 
@@ -115,8 +124,13 @@ Successful apply, including the no-op path, creates a boot/config-bound
 rescan-ready.json record. When recovery is enabled, managed VM startup
 and ACS application require that record and recheck the expected BAR0
 values. Any changed relevant configuration or reboot requires fresh
-qualification. Apply invalidates old readiness before preflight. Dry-run
-and check never issue PCI writes or establish readiness.
+qualification. The readiness reader refuses duplicate keys, changing,
+oversized or nonprivate records. Apply invalidates old readiness before
+preflight; disabled apply and installer file transactions invalidate it
+as well. A final publication/unlink sync failure attempts to restore
+pending evidence and invalidate ready. If the filesystem cannot sustain
+these operations, keep the host offline: the interlock may itself be
+unreliable. Dry-run and check never issue PCI writes or establish readiness.
 
 ## Boot integration
 
@@ -141,5 +155,8 @@ P2P performance is mandatory.
 python3 -m unittest discover -s tests -p test_bar_recovery.py -v
 ```
 
-Synthetic PCI trees and mocked removal/rescan calls; no physical hardware
-writes.
+Synthetic PCI/process trees, mocked removal/rescan calls and filesystem
+fault injection; no physical hardware writes. Process and PCI snapshots
+are not atomic and do not prevent noncooperating VM starts or privileged
+writers. The pending record remains boot-local, not persistent across
+reboot; preserve it before any approved power cycle.
