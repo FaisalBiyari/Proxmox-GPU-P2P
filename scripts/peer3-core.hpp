@@ -50,6 +50,19 @@ inline void require(bool ok, const std::string& reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
+// The two streams can access either device's allocation. Always attempt
+// both drains, but never release memory, streams or peer mappings unless
+// both succeeded and no earlier runtime operation left completion uncertain.
+// Stop at the first release failure: ownership after a failed call may be
+// ambiguous. The owner must not retry the destructive sequence.
+template<class DrainA, class DrainB, class... Release>
+bool cleanup_pair(bool prior_uncertainty, DrainA drain_a, DrainB drain_b,
+                  Release... release) {
+    const bool a_drained = drain_a();
+    const bool b_drained = drain_b();
+    return !prior_uncertainty && a_drained && b_drained && (release() && ...);
+}
+
 struct Options {
     unsigned devices = 0; // mandatory, not inferred from whatever HIP sees
     unsigned size_mib = 512;
