@@ -142,7 +142,7 @@ it does not establish collective correctness or hardware isolation.
 CPU tests compile the shared oracle and orchestration under undefined-
 behavior sanitization with injected transfer faults and the actual shared
 cleanup gate (both drain failures, each of six release failures, prior
-runtime uncertainty, and normal operation order). A separate job
+runtime uncertainty, and normal operation order). The same CPU job
 cross-checks logs emitted by the actual shared C++ CPU harness against
 the independent Python audit (not hardware evidence). Python tests cover
 manifest and binary binding, descriptor execution, full matrix replay,
