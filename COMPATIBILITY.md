@@ -24,7 +24,7 @@ single trusted administrative domain, not mutually untrusted tenants.
 | Two separate four-GPU sets on disjoint physical switch chains | Historical reference inventory and automated ownership-policy tests; simultaneous current workloads not qualified |
 | 2–8 AMD GPU functions per set, one function per physical slot | Solver and validation contract; each count, GPU model and topology needs physical evidence |
 | gfx1030 HIP kernels | Native compile/link in hosted CI, not GPU execution |
-| Linux/amdgpu guest with matching ROCm, HIP and RCCL | Candidate; exact versions, firmware and supported log formats must be recorded |
+| Linux/amdgpu guest with matching ROCm, HIP and RCCL | Candidate; exact versions, firmware, a single identifiable resident HIP runtime and supported RCCL log formats must be recorded; v3 evidence required |
 | Q35 + patched pinned SeaBIOS + generated x3130/xio3130 topology | Candidate; CI proves inert boot and expected refusal on missing topology, not a successful real-device identity boot |
 | Stock PVE/Linux host kernel | Intended design; no project host-kernel patch; exact host and guest driver/kernel combinations need testing |
 | Optional scoped BAR recovery | Automated synthetic inventory/recovery tests; only qualify on a naturally observed missing-BAR condition |

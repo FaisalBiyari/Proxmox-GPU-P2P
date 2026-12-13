@@ -297,12 +297,59 @@ a late refusal retains any journal, not an automatic extra mutation.
 
 Nineteen generator tests, six guard tests, two ACS cases and two safe
 configuration entrypoint cases raise the Python floor to 418 (391 ordinary,
-27 root). The earlier partial candidate passed its Python suite; check
-the final exact candidate CI for execution evidence. No physical PCI
+27 root). The final run 49078103881 at
+3090518b6b259c1edf927f4091eed442f503e6c7 passed all eight jobs and
+418 Python tests without skips. No physical PCI
 writes or VM startups have been performed. These are cooperative locks
 and non-atomic snapshots, not lifetime exclusion or protection against
 privileged external writers. Further source-loader and filesystem fault
 review and RCCL pre-collective manifest binding remain open.
+
+## Batch 5: installer source trust, RCCL pre-collective identity and privileged commands (part C)
+
+The installer now captures all root-controlled source files under both
+maintenance locks, validates bounded regular single-link descriptors,
+checks exact shell bytes through stdin with a minimal environment, and
+compiles privileged companions from the same captured snapshot used
+for staging. Recheck the snapshot before beginning and at file/transaction
+boundaries. Validate the actual staged administrator/new configuration
+instead of a separately read live copy. No cached bytecode or second path
+load is used. Fixed executable and environment checks cover installer,
+guard, ACS status and guest dmesg; diagnostics refuse rather than being
+silently accepted. Captured output length checks do not impose a
+kernel-level bound on subprocess output or duration.
+
+RCCL now validates the independently recorded host manifest digest
+before selecting GPUs or creating a collective group. Require one
+unambiguous already-resident AMD HIP runtime mapping, verify file
+device/inode, use RTLD_NOLOAD and explicit HIP C ABI signatures, and
+check the complete PCI set and selected rank. All ranks must agree on
+the same reviewed manifest, runtime and ordered PCI map over Gloo before
+RCCL creation; recheck before and after the run/teardown. The separate
+v3 transport audit matches each rank's log PCI identity to the pre-run
+HIP mapping and manifest digest (not just a matching aggregate set).
+Older receipts must be rerun. New receipt/log writes/readbacks use
+private permissions, stable descriptors and directory synchronization
+for publication. A CPU shared-object fixture tests the actual Linux
+loader/API boundary, with mocked worker refusal before collective
+creation. This is not real ROCm qualification; differently packaged
+or multiple resident runtime images are intentionally refused.
+
+The guest manifest reader checks full descriptor metadata stability.
+The guest compiler is loaded from validated source bytes, not cached
+bytecode, with root-owned ancestry for root verification and reviewed
+user/root ancestry for unprivileged parsing. Guest reports use exclusive
+private output and file/directory synchronization; recheck the manifest
+and boot before publication. The initial script itself must already be
+trusted. No new hardware or performance qualification is implied.
+
+Seven installer tests (five root), twelve RCCL cases, four guest cases,
+one guard and one ACS test raise the mandatory floor to 443 Python
+regressions (411 ordinary, 32 root). Intermediate installer and RCCL
+candidates passed 425 and 437 tests, respectively, without skips.
+Check the final exact candidate run. The final review still needs to
+reconcile residual source and evidence boundaries, then advance to
+positive-path simulated firmware qualification.
 
 ## Migration and constraints
 

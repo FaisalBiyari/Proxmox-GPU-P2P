@@ -18,6 +18,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_rccl_validation.py -v
           python3 scripts/rccl-check.py --help
           if python3 scripts/rccl-check.py --ranks 1; then exit 1; fi
+          if python3 scripts/rccl-check.py --ranks 4 --log-dir /tmp/unused; then exit 1; fi
   distributed-cpu:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

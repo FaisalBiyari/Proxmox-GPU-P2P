@@ -95,8 +95,9 @@ unchanged or copy its addresses onto another host.
    complete `PEER3: PASS` for all directed pairs and three transfer modes.
    Preserve the v2 receipt and compare bandwidth against actual hardware baselines.
 8. **Validate RCCL**: follow [docs/44-rccl-validation.md](docs/44-rccl-validation.md)
-   for the all-rank FP32 SUM test and separate per-rank channel evidence audit.
-   Both gates must pass before application testing.
+   for the manifest-bound all-rank FP32 SUM test (pre-collective HIP PCI
+   identity) and separate per-rank channel evidence audit. Require a v3
+   numerical receipt and both gates before application testing.
 9. **Serve the model**: follow [docs/46-vllm-serving.md](docs/46-vllm-serving.md)
    for the authenticated loopback-only TP4 launcher, private key, readiness
    check and supervised operation. Review serving transport independently;

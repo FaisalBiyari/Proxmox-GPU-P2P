@@ -65,7 +65,10 @@
   hashes, delete markers or bypass the hook. See [32-generator.md](32-generator.md).
 - **RCCL numerical failure, missing final receipt or timeout** → stop the
   validation. Review rank/trial diagnostics, raw HIP results and the current
-  mapping. Do not use reported bandwidth or start serving. The CPU control
+  mapping. A pre-collective HIP identity or resident runtime refusal
+  requires review of the actual ROCm/PyTorch packaging, manifest and
+  rank mapping. Do not load a second HIP runtime or reuse a v2 receipt
+  to bypass the new v3 gate. Do not use reported bandwidth or start serving. The CPU control
   group aggregates all ranks' numerical results; a nonzero worker/launcher
   exit is a failure. See [44-rccl-validation.md](44-rccl-validation.md).
 - **Guest identity verification refusal** → stop qualification. Compare
