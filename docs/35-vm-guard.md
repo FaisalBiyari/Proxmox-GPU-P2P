@@ -78,8 +78,15 @@ for devices retained after configuration edits. Failure to read the inventory,
 status or a running process is a refusal. The complete registered set must
 be claimed. Before ACS, the hook verifies the root-owned deployment bundle
 at /etc/proxmox-gpu-p2p/<VMID>, current host resources, both VM config views
-and the sealed ROM digest. Missing/stale data fails closed. The hook does
-not run qm showcmd (PVE may activate storage); explicitly inspect that in
+and the sealed ROM digest. The hook computes a canonical digest of the
+bounded parsed configuration and requires both the generator and ACS
+helper to observe that same snapshot. Boot/configuration and recovery
+readiness are rechecked around the helper calls, and the complete bundle
+is verified again after ACS before permitting startup. Missing/stale data
+or a failed post-ACS check fails closed; retain any ACS journal and recover
+offline, not by automatically writing more registers. Generator verification
+shares the ACS lock but does not acquire the already-held host lock.
+The hook does not run qm showcmd (PVE may activate storage); explicitly inspect that in
 maintenance. The ACS helper receives only this
 VM's claimed GPUs, selecting its entire owner set rather than the whole
 fleet. Shared upstream bridges remain refused. ACS approval, readback and
