@@ -334,6 +334,46 @@ class GuestTests(unittest.TestCase):
         with self.assertRaisesRegex(v.Refuse,"changed during verification"):
             v.verify(self.m,self.pci,self.kfd,self.drm,self.boot,self.efi,mutate)
 
+    def test_noncanonical_kfd_node_alias_refused(self):
+        (self.kfd / "2").rename(self.kfd / "01")
+        with self.assertRaisesRegex(v.Refuse, "noncanonical KFD"):
+            self.verify()
+
+    def test_kfd_node_outside_unsigned_range_refused(self):
+        (self.kfd / "2").rename(self.kfd / "4294967296")
+        with self.assertRaisesRegex(v.Refuse, "noncanonical KFD"):
+            self.verify()
+
+    def test_zero_boot_id_refused(self):
+        self.boot.write_text("00000000-0000-0000-0000-000000000000")
+        with self.assertRaisesRegex(v.Refuse, "invalid guest boot ID"):
+            self.verify()
+
+    def test_late_kernel_diagnostic_refused(self):
+        original = self.runner
+        calls = 0
+        def mutate(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.log += b"[ 3.0] amdgpu: GPU reset failed\n"
+            return original(*args, **kwargs)
+        with self.assertRaisesRegex(v.Refuse, "kernel diagnostic"):
+            v.verify(self.m, self.pci, self.kfd, self.drm, self.boot, self.efi, mutate)
+        self.assertEqual(calls, 2)
+
+    def test_late_efi_state_change_refused(self):
+        original = self.runner
+        calls = 0
+        def mutate(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.efi.mkdir()
+            return original(*args, **kwargs)
+        with self.assertRaisesRegex(v.Refuse, "changed during verification"):
+            v.verify(self.m, self.pci, self.kfd, self.drm, self.boot, self.efi, mutate)
+
     def test_uefi_refused(self):
         self.efi.mkdir()
         with self.assertRaisesRegex(v.Refuse,"UEFI"):
