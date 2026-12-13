@@ -7,6 +7,7 @@ This module builds an explicit argv, checks the runtime, and execs vLLM.
 No background process, PID file, automatic restart, or hardware mutation.
 """
 import argparse
+import importlib.util
 from decimal import Decimal
 import os
 from pathlib import Path
@@ -18,6 +19,11 @@ import sys
 TOKEN = re.compile(rb"[A-Za-z0-9_-]{32,128}")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
 TP = 4
+
+_identity_spec = importlib.util.spec_from_file_location(
+    "serve_identity", Path(__file__).resolve().with_name("serve_identity.py"))
+identity = importlib.util.module_from_spec(_identity_spec)
+_identity_spec.loader.exec_module(identity)
 RUNTIME_CHECK = """
 import torch
 import torch.distributed as dist
@@ -181,6 +187,9 @@ def main():
         print("API key validated, not printed. Plan only: no GPU/runtime qualification.")
         return 0
     preflight(argv, env, sys.executable)
+    # execve preserves PID and process start ticks. Give the operator an
+    # out-of-band identity rather than trusting a PID discovered from a port.
+    print("SERVING_IDENTITY=" + identity.process_identity(os.getpid(), os.geteuid()), flush=True)
     env["VLLM_API_KEY"] = key
     print("Starting vLLM in foreground; startup is not readiness or P2P proof.", flush=True)
     os.execve(argv[0], argv, env)
@@ -189,7 +198,7 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (Refuse, OSError, ValueError, subprocess.SubprocessError) as exc:
+    except (Refuse, identity.Refuse, OSError, ValueError, subprocess.SubprocessError) as exc:
         # Never print environment dictionaries, tokens or file contents.
         print(f"vllm-tp4: REFUSE: {exc}", file=sys.stderr)
         sys.exit(1)
