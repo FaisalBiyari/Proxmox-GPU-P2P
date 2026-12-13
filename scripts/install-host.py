@@ -89,7 +89,11 @@ def read(path):
                 and s.st_nlink == 1 and not s.st_mode & 0o7022
                 and 0 <= s.st_size <= LIMIT, f"unsafe regular file: {path}")
         raw = f.read(LIMIT + 1)
-        require(len(raw) == s.st_size, f"file changed while reading: {path}")
+        end = os.fstat(f.fileno())
+        require(len(raw) == s.st_size and
+                (s.st_size, s.st_mtime_ns, s.st_ctime_ns) ==
+                (end.st_size, end.st_mtime_ns, end.st_ctime_ns),
+                f"file changed while reading: {path}")
         return raw, stat.S_IMODE(s.st_mode)
 
 
@@ -180,7 +184,14 @@ def locked(path):
 def check_services(runner=command):
     for unit in UNITS:
         output = runner(["systemctl", "show", unit, "--property=LoadState,ActiveState,UnitFileState,Job,FragmentPath,DropInPaths"])
-        fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        fields = {}
+        for line in output.splitlines():
+            key, sep, value = line.partition("=")
+            require(sep and key not in fields, f"{unit}: ambiguous systemd property output")
+            fields[key] = value
+        require(set(fields) == {"LoadState", "ActiveState", "UnitFileState", "Job",
+                                "FragmentPath", "DropInPaths"},
+                f"{unit}: incomplete or unexpected systemd property output")
         require(fields.get("LoadState") in ("loaded", "not-found")
                 and fields.get("ActiveState") in ("inactive", "failed")
                 and fields.get("UnitFileState") in ("", "disabled", "static")
@@ -202,6 +213,12 @@ def check_runtime(guard, acs, runtime=RUNTIME):
     if exists(runtime / "acs-state.json"):
         require(not acs.Journal(runtime, guard.boot_id()).records,
                 "restore ACS with the original installed tools/config before installation or rollback")
+
+
+def invalidate_runtime_ready(runtime=RUNTIME):
+    """Do not carry a pre-upgrade qualification receipt into new tooling."""
+    if exists(runtime / "rescan-ready.json"):
+        remove(runtime / "rescan-ready.json")
 
 
 class Store:
@@ -328,7 +345,8 @@ class Store:
             require(identity(self.dest(e["path"])) == e[phase], f"file drift: {e['path']}")
         write(self.pending, encode({"id": token, "action": action}), 0o600)
 
-    def finish(self, token, phase, reload_units):
+    def finish(self, token, phase, reload_units, recheck=None):
+        recheck = (lambda: None) if recheck is None else recheck
         directory, m = self.tx(token)
         self.check_predecessor(m)
         marker = load_json(self.pending)
@@ -338,7 +356,13 @@ class Store:
                 "invalid recovery direction")
         initial_head = self.token()
         require(initial_head in (token, m["previous"]), "transaction head changed")
+        def check_boundary(expected_head):
+            recheck()
+            require(load_json(self.pending) == marker and self.token() == expected_head,
+                    "transaction marker or head changed; preserve pending marker")
+
         # Preflight all files before changing any of them.
+        check_boundary(initial_head)
         for e in m["entries"]:
             safe_dir(self.dest(e["path"]).parent)
             if e["path"] == CONF and phase == "before":
@@ -349,6 +373,7 @@ class Store:
             name, expected = e["path"], e[phase]
             if name == CONF and phase == "before":
                 continue
+            check_boundary(initial_head)
             dest = self.dest(name)
             safe_dir(dest.parent)
             observed = identity(dest)
@@ -364,7 +389,9 @@ class Store:
                         f"snapshot changed before write: {name}")
                 write(dest, raw, expected["mode"])
             require(identity(dest) == expected, f"post-write verification failed: {name}")
+        check_boundary(initial_head)
         reload_units()
+        check_boundary(initial_head)
         # A successful reload or individual write is not a transaction
         # receipt. Recheck every intended destination, including files
         # written earlier, and the snapshot/marker before committing head.
@@ -390,8 +417,21 @@ class Store:
         else:
             write(self.current, encode({"id": new}), 0o600)
         require(self.token() == new, "transaction head verification failed")
+        check_boundary(new)
         verify_final()
-        remove(self.pending)
+        # An unlink can succeed and the subsequent directory fsync fail.
+        # Restore the interlock on such a failure rather than reporting a
+        # clean transaction. A permanently failing filesystem still needs
+        # offline administrator intervention.
+        try:
+            remove(self.pending)
+        except (Exception, KeyboardInterrupt):
+            if not exists(self.pending):
+                try:
+                    write(self.pending, encode(marker), 0o600)
+                except (Exception, KeyboardInterrupt) as exc:
+                    raise Refuse("could not restore pending transaction marker; keep host offline") from exc
+            raise
         return new
 
 
@@ -491,10 +531,17 @@ def main():
         # refuse while they remain attached. Do not change VM config here.
         if args.action == "recover":
             no_attached_hooks(guard)
+        # New or restored tooling must not inherit an earlier recovery
+        # receipt. Pending already exists, so a failed invalidation blocks
+        # cooperating VM starts and recovery.
+        invalidate_runtime_ready()
+        def recheck_maintenance():
+            maintenance(guard, recovery, acs)
+            if phase == "before":
+                no_attached_hooks(guard)
         def reload_units():
             command(["systemctl", "daemon-reload"])
-            check_services()
-        new = store.finish(token, phase, reload_units)
+        new = store.finish(token, phase, reload_units, recheck=recheck_maintenance)
         print(f"Host file transaction complete: {token}; installed head={new}")
         print("Configuration retained; no hooks attached, services enabled or PCI changes performed.")
 
