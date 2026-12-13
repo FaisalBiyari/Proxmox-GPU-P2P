@@ -314,12 +314,14 @@ void run_pair(Pair& pair, int a, int b, std::size_t words,
             }
             out << "VERIFIED " << phase << " bytes=" << bytes << " payload_words=" << words
                 << " guard_words_per_buffer=" << 2*guard_words
-                << " wrong=0 seconds=" << std::fixed << std::setprecision(6) << seconds
-                << " GiB/s=" << std::setprecision(3) << rate << '\n' << std::flush;
+                << " wrong=0 seconds=" << std::defaultfloat
+                << std::setprecision(std::numeric_limits<double>::max_digits10) << seconds
+                << " GiB/s=" << rate << '\n' << std::flush;
         }
         const auto s = summarize(rates);
         out << "SUMMARY pair=" << a << "->" << b << " mode=" << name(m)
-            << " timed=" << rates.size() << " min_GiB/s=" << s.min
+            << " timed=" << rates.size() << " min_GiB/s="
+            << std::defaultfloat << std::setprecision(std::numeric_limits<double>::max_digits10) << s.min
             << " median_GiB/s=" << s.median << " max_GiB/s=" << s.max << '\n' << std::flush;
     }
 }
