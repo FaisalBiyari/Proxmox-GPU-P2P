@@ -56,6 +56,15 @@ hardware-qualified deployment. The repository remains subject to
 - Additional host-side input, ownership, ACS and recovery interlocks;
   checked SeaBIOS arithmetic, region containment and empty-window readback;
   installer transaction and rollback fault coverage (Stage 1, batches 1–3).
+- Boot/manifest-bound collective transport receipts, guest identity and HIP
+  cleanup checks, identity-bound local vLLM readiness and model/venv
+  trust checks, and additional host lifecycle interlocks (batch 4).
+- Raw HIP exact PCI inventory, ordinal drift detection and independently
+  audited manifest/binary/log-bound v2 evidence (batch 5 part A).
+- Durable private bundle creation and ROM sealing with independently
+  reviewed build hash, bounded privileged companion/configuration reads,
+  shared configuration digest and post-ACS bundle verification
+  (batch 5 part B). See [static audit](docs/phase2-static-audit.md).
 - Public-source status and confidential security reporting guidance;
   a read-only, digest-verified historical evidence archive helper and
   synthetic regression tests. Administrative withdrawal of unapproved
@@ -66,7 +75,11 @@ hardware-qualified deployment. The repository remains subject to
 
 Existing deployments require a reviewed migration of all companion
 tools/configuration and regeneration of per-VM bundles and profiles.
-Do not deploy legacy address-only verification or reuse unreviewed ROMs.
+New ROM seals require the independently recorded build SHA-256; preserve
+old complete seals only after reviewing matching build evidence. Raw HIP
+qualification requires the manifest-bound runner; the local vLLM readiness
+probe requires the trusted launch identity. Do not deploy legacy
+address-only verification or reuse unreviewed ROMs.
 See [docs/33-installation.md](docs/33-installation.md),
 [docs/32-generator.md](docs/32-generator.md) and
 [docs/49-hardware-qualification.md](docs/49-hardware-qualification.md).
