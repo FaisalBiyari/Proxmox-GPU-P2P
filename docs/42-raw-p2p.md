@@ -16,26 +16,54 @@ hipcc -std=c++17 -O2 scripts/peer3.cu -o peer3
 
 Build for the actual GPU architecture; e.g. --offload-arch=gfx1030 for
 a confirmed compatible device. Do not change drivers or override an
-architecture solely for this test. Specify the exact expected visible GPU
-count (2–8) and compare printed PCI BDFs against guest-expected.json.
-HIP ordinals need not match firmware order. Every directed pair must
-support peer access; no skips are accepted.
+architecture solely for this test. The raw executable now requires both
+--devices (2–8) and --expected-bdfs (comma-separated full reviewed PCI
+addresses). It verifies the exact PCI set before any peer-access query
+or allocation, then rechecks the ordinal-to-BDF mapping around every
+pair. HIP ordinals need not match firmware order, but they must remain
+stable within a run. Case and zero-extended domain spelling are
+normalized; missing/duplicate/malformed/foreign addresses are refused.
+This does not make a live device mapping atomic or authorize hotplug.
+Every directed pair must support peer access; no skips are accepted.
 
-Example on an idle four-GPU VM, first run a small smoke test:
+For guest qualification use the manifest-bound runner as the same
+unprivileged user that will run the workload. First independently review
+and record the candidate binary SHA-256 (after the reviewed build), and
+obtain HOST_MANIFEST_SHA256 from the reviewed host bundle, not by hashing
+an untrusted guest copy. Set MANIFEST to its reviewed guest-local path,
+PEER3_BINARY to the canonical absolute path of the reviewed executable,
+and PEER3_SHA256 to its recorded digest. Complete the root guest identity
+check in [41-guest-identity.md](41-guest-identity.md) for this boot first.
 
 ```bash
-set -o pipefail
-./peer3 --devices 4 --size-mib 1 --iters 1 --warmup 0 2>&1 | tee peer3-smoke.log
+umask 077
+RUN_DIR=$(mktemp -d)
+python3 -I scripts/peer3-run.py --manifest "$MANIFEST" \
+  --sha256 "$HOST_MANIFEST_SHA256" --binary "$PEER3_BINARY" \
+  --binary-sha256 "$PEER3_SHA256" --log-dir "$RUN_DIR" \
+  --size-mib 1 --iters 1 --warmup 0
 ```
 
-After it succeeds, run full validation:
+Only after exit 0 and PEER3 EVIDENCE PASS, create a NEW private directory
+and repeat with --size-mib 512 --iters 3 --warmup 1, then a second
+reviewed seed. The runner derives the count and expected PCI set from
+the validated manifest, verifies the binary hash, executes the verified
+ELF descriptor without a second pathname lookup, records combined output
+in peer3.log and checks the full ordered v2 log. Inspect progress from a
+separate terminal with tail -f on that private log. It does not impose
+a timeout or force-kill/retry a blocked benchmark. An interrupted run
+may leave a process active: keep GPUs idle and recover offline. No success
+receipt is published after a detected failure. For a valid run it writes
+peer3-evidence.json, containing manifest, boot, binary and log digests,
+parameters, GPU identities, counters and visibility metadata. Preserve
+these privately along with independent guest identity reports before and
+after the run; compare the same boot and PCI/KFD identities. A receipt
+is not attestation against root/the workload UID or a malicious binary.
 
-```bash
-set -o pipefail
-./peer3 --devices 4 --size-mib 512 --iters 3 --warmup 1 2>&1 | tee peer3-full.log
-```
-
-Replace 4 with the expected count. Defaults: 512 MiB payload, 3 measured
+Direct CLI use with a manually reviewed --expected-bdfs set is available
+for non-guest baselines, but does not produce a manifest-bound receipt.
+Do not use PCI addresses from another machine. The older count-only CLI
+and v1 log format are intentionally refused for updated qualification. Defaults: 512 MiB payload, 3 measured
 iterations, 1 warmup. Bounds: 1–1024 MiB, 1–10 measured iterations,
 0–5 warmups. --seed DECIMAL varies the deterministic 32-bit seed.
 One source and one destination allocation per pair; 8 KiB guard space
@@ -90,8 +118,13 @@ no universal performance threshold. Report each mode separately.
 
 ## Acceptance
 
-Require exit status 0, no FAIL, every VERIFIED line with wrong=0, and final
-PEER3: PASS with the expected counts:
+Require runner exit status 0, PEER3 EVIDENCE PASS, fresh v2 receipt and
+log SHA-256, no FAIL, every VERIFIED line with wrong=0, and final
+PEER3: PASS with the expected counts. The independent parser requires
+exact sequence, parameters, seed, payload/guard sizes, complete counters
+and consistent timing/rate and min/median/max. Round-trip numeric output
+avoids rounding ambiguity; any unexpected log records require review
+rather than editing the log. The expected counts are:
 
 - pairs = N × (N−1)
 - verified_transfers = pairs × 3 × (warmup + iters)
@@ -110,6 +143,10 @@ CPU tests compile the shared oracle and orchestration under undefined-
 behavior sanitization with injected transfer faults and the actual shared
 cleanup gate (both drain failures, each of six release failures, prior
 runtime uncertainty, and normal operation order). A separate job
+cross-checks logs emitted by the actual shared C++ CPU harness against
+the independent Python audit (not hardware evidence). Python tests cover
+manifest and binary binding, descriptor execution, full matrix replay,
+malformed logs, stale boot and artifact mutation. A separate job
 compiles/links the actual HIP kernels for gfx1030 using the Ubuntu
 distribution toolchain and checks CLI behavior without GPUs. CI does not
 exercise physical peer transfers or measure bandwidth. Actual GPU/ROCm
