@@ -220,8 +220,11 @@ register writes and retains journal evidence. No changes to the ACS bit
 mask, approved topology, scoped rescan policy or performance settings.
 
 Eighteen new recovery cases, six installer cases (four root fixtures),
-and five ACS cases increase the mandatory Python coverage floor to 371
-(344 ordinary, 27 root). Check the actual final candidate run. Snapshots
+five ACS cases and two entrypoint cases increase the mandatory Python
+coverage floor to 373 (346 ordinary, 27 root). The early run 49073000886
+passed installer fixtures but exposed three outdated companion-loading
+mocks in the ordinary suite; these were reconciled without dropping
+coverage. Check the actual final candidate run. Snapshots
 and locks are not atomic PVE startup exclusion. Permanent storage errors,
 process death at a commit boundary, other writers, kernel consumers and
 physical PCI behavior remain outside these offline guarantees. Further
