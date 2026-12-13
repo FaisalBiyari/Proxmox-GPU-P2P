@@ -14,7 +14,10 @@ GPU count (2–8), one rank per GPU, no worker restarts. Review visibility
 and transport-related environment variables before running; the harness
 does not override your P2P, protocol or algorithm tuning.
 
-Example for an idle four-GPU VM, using a fresh private directory:
+Example for an idle four-GPU VM, using a fresh private directory.
+Set HOST_MANIFEST_SHA256 to the independently recorded lowercase SHA-256
+of the reviewed host-generated manifest (not a hash of the untrusted
+guest copy); replace the manifest path with its actual location.
 
 ```bash
 set -euo pipefail
@@ -23,7 +26,8 @@ echo "RCCL evidence directory: $RUN_DIR"
 torchrun --standalone --nnodes=1 --nproc-per-node=4 --max-restarts=0 \
   scripts/rccl-check.py --ranks 4 --size-mib 1 --iters 2 --warmup 1 \
   --log-dir "$RUN_DIR" 2>&1 | tee "$RUN_DIR/console.log"
-python3 scripts/rccl-transport.py --log-dir "$RUN_DIR"
+python3 scripts/rccl-transport.py --log-dir "$RUN_DIR" \
+  --manifest /path/to/guest-expected.json --sha256 "$HOST_MANIFEST_SHA256"
 ```
 
 For full validation, repeat in a NEW directory with --size-mib 256
@@ -40,10 +44,13 @@ or remove PCI devices to recover a stuck process.
 
 The worker selects its local GPU before creating any process group.
 It verifies exact single-node world/local size, rank-to-device mapping,
-consistent launch metadata, visible GPU count, unique process IDs and
-available UUIDs. Compare the logged physical guest PCI identities
-against the reviewed guest-expected.json. This script does not establish
-the physical host mapping.
+strictly typed launch metadata, visible GPU count, unique process IDs,
+current guest boot identity and consistent runtime/tuning metadata. GPU
+UUIDs must either all be unavailable or all be present and unique (case
+insensitive); some ROCm PyTorch builds expose no UUID. Ordinals or UUIDs
+alone do not establish PCI identity. The mandatory transport audit binds
+its observed guest PCI inventory to the independently reviewed manifest.
+This does not establish physical host mapping.
 
 The default process group is CPU Gloo, used only for rank metadata,
 pre-trial synchronization, timing and mismatch aggregation.
@@ -94,16 +101,27 @@ not sustained back-to-back throughput or a vLLM workload benchmark.
 
 The worker requests INFO logs for INIT, GRAPH, P2P, SHM and NET and
 sets a separate NCCL_DEBUG_FILE for every rank before importing torch.
-The audit accepts only a complete numerical receipt and fresh per-rank
-logs from a common communicator. It checks process/host/rank identity,
-PCI bus IDs, declared collective channel count, and strongly connected
+The audit accepts only a complete version-2 numerical receipt and fresh
+per-rank logs from a common communicator. Version-1 receipts must be
+replaced by a fresh run; do not edit an old receipt to pass. Duplicate JSON
+keys, nonfinite constants, ambiguous numeric types and incomplete records
+are refused. Run the audit in the original private log directory and
+same guest boot. Supply the reviewed version-2 guest manifest and the
+independent host-recorded SHA-256; the shared guest manifest validator
+verifies its schema and digest without accessing PCI hardware. The exact
+set of observed RCCL PCI IDs must match that manifest. It checks
+process/host/rank/evidence-device identity, PCI bus IDs, declared
+collective channel count, and strongly connected
 observed directed channel edges on each collective channel. It rejects
 SHM, NET, indirect P2P, warnings, missing edges, ambiguous communicators
 and unknown record formats. Supported explicit direct paths are
 P2P/IPC (including read/CE variants) and P2P/direct pointer variants.
 Other variants (including CUMEM) are intentionally not qualified by
 this parser. The supported formats are based on RCCL 6.4.3/develop
-source records; older/newer versions may require parser updates.
+source records; older/newer versions may require parser updates. The
+packed bus identity conversion follows RCCL's busIdToInt64 in
+[src/misc/utils.cc (ROCm 6.4.3)](https://github.com/ROCm/rccl/blob/rocm-6.4.3/src/misc/utils.cc).
+The audit prints the verified manifest digest and current boot ID.
 A missing or unrecognized log is NOT QUALIFIED, not proof of fallback.
 
 A transport evidence PASS means observed channel setup records satisfy
@@ -119,17 +137,20 @@ from normalized busbw alone or force NCCL options to bypass a failure.
 Require all of the following before advancing to application validation:
 
 - torchrun exit 0 and RCCL NUMERICAL PASS with the expected counts.
-- Complete numerical.json receipt: N ranks, warmup + iters verified
+- Complete version-2 numerical.json receipt: N ranks, warmup + iters verified
   trials, iters timed trials, no mismatches.
 - rccl-transport.py exit 0 and RCCL TRANSPORT EVIDENCE PASS.
-- All rank PCI bus IDs agree with the guest bundle (RCCL log IDs are
-  packed hexadecimal PCI identifiers; decode/compare with lspci).
+- Automatic manifest digest/PCI-set verification, same boot and original
+  directory, plus independent operator comparison of rank PCI IDs to
+  lspci, the guest verification report and HIP results.
 - Hardware-specific throughput and physical-route evidence reviewed.
 
 Retain the console, per-rank logs, receipt, runtime versions and
 environment information together with the raw HIP results. Keep private
 logs out of Git; review them for host identifiers before sharing.
-The audit is not a cryptographic attestation of log provenance. Use
+The audit is not a cryptographic attestation of log provenance. Same-boot
+or same-directory evidence can still be stale if copied by a privileged
+actor. Run the live audit before a reboot, preserve its output, and use
 only the evidence from a successfully completed, controlled run.
 
 ## CI limits
