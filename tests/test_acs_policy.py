@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Host-independent ACS tests. Never access physical PCI config space."""
 import importlib.util
+import json
 import os
 from unittest.mock import patch
 from pathlib import Path
@@ -334,6 +335,39 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(a.Refuse, "rollback incomplete"):
             self.execute("apply")
 
+    def test_owner_activity_after_journal_blocks_write(self):
+        def check(_):
+            if self.journal.saves:
+                raise a.Refuse("VM started after journal")
+        with self.assertRaisesRegex(a.Refuse, "VM started"):
+            self.execute("apply", check)
+        self.assertEqual(self.io.writes, [])
+        self.assertIn(BRIDGE, self.journal.records)
+
+    def test_late_owner_activity_prevents_further_writes_and_rollback(self):
+        other = FakeIO(BRIDGE2)
+        self.ios[BRIDGE2] = other
+        self.owners[BRIDGE2] = "1002"
+        def check(_):
+            if self.io.writes:
+                raise a.Refuse("VM became active")
+        with self.assertRaisesRegex(a.Refuse, "rollback incomplete"):
+            self.execute("apply", check)
+        self.assertEqual(len(self.io.writes), 1)
+        self.assertEqual(other.writes, [])
+        self.assertEqual(len(self.journal.records), 2)
+
+    def test_malformed_baseline_record_refused(self):
+        self.execute("apply")
+        original = dict(self.journal.records[BRIDGE])
+        for record in (None, dict(original, cap=float(original["cap"])),
+                       dict(original, extra=True), dict(original, offset=float(original["offset"]))):
+            self.journal.records[BRIDGE] = record
+            before = self.io.writes.copy()
+            with self.subTest(record=record), self.assertRaises(a.Refuse):
+                self.execute("apply")
+            self.assertEqual(self.io.writes, before)
+
     def test_no_acs_aborts_before_writes(self):
         other = FakeIO(BRIDGE2)
         other.acs = None
@@ -343,6 +377,38 @@ class TransactionTests(unittest.TestCase):
             self.execute("apply")
         self.assertEqual(self.io.writes, [])
         self.assertEqual(self.journal.records, {})
+
+
+class JournalTests(unittest.TestCase):
+    def test_journal_rejects_ambiguous_and_nonprivate_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            path = directory / "acs-state.json"
+            valid = {"version": 1, "boot_id": "fixture", "bridges": {}}
+            with patch.object(a, "safe_fd", side_effect=lambda p, flags, **kw: os.open(p, flags)):
+                for raw in ('{"version":1,"version":1,"boot_id":"fixture","bridges":{}}',
+                            json.dumps(dict(valid, version=True)),
+                            json.dumps(dict(valid, extra=True))):
+                    path.write_text(raw)
+                    path.chmod(0o600)
+                    with self.subTest(raw=raw), self.assertRaises(a.Refuse):
+                        a.Journal(directory, "fixture")
+                path.write_text(json.dumps(valid))
+                path.chmod(0o644)
+                with self.assertRaises(a.Refuse):
+                    a.Journal(directory, "fixture")
+                path.chmod(0o600)
+                self.assertEqual(a.Journal(directory, "fixture").records, {})
+
+    def test_journal_roundtrip_keeps_private_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch.object(a, "safe_fd", side_effect=lambda p, flags, **kw: os.open(p, flags)):
+                journal = a.Journal(directory, "fixture")
+                journal.records = {BRIDGE: {"original": 29}}
+                journal.save()
+                self.assertEqual(a.Journal(directory, "fixture").records, journal.records)
+                self.assertEqual((directory / "acs-state.json").stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
