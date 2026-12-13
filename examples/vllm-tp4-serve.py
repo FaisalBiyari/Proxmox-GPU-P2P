@@ -98,42 +98,134 @@ def private_key(path, uid):
                 and stat.S_IMODE(info.st_mode) == 0o600 and 32 <= info.st_size <= 129,
                 "API key must be a private, owned, single-link regular file (0600)")
         raw = f.read(130)
-        require(len(raw) == info.st_size, "API key file changed while reading")
+        after = os.fstat(f.fileno())
+        require(len(raw) == info.st_size and
+                (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                "API key file changed while reading")
     if raw.endswith(b"\n"):
         raw = raw[:-1]
     require(TOKEN.fullmatch(raw), "API key must be one 32..128 character base64url/hex token")
     return raw.decode("ascii")
 
 
-def local_model(path):
-    require(path.is_absolute(), "model must be an absolute local directory, not a Hub ID")
-    path = path.resolve(strict=True)
-    require(path.is_dir() and (path / "config.json").is_file()
-            and any(p.is_file() for p in path.glob("*.safetensors")),
+def trusted_directory(path, uid, *, ancestor=False):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, uid)
+            and (not info.st_mode & 0o022 or
+                 (ancestor and info.st_uid == 0 and info.st_mode & stat.S_ISVTX)),
+            "unsafe directory ownership, write permissions or symlink")
+
+
+def trusted_ancestry(path, uid):
+    require(path.is_absolute() and ".." not in path.parts,
+            "require an absolute local path without parent traversal")
+    for parent in reversed(path.parents):
+        trusted_directory(parent, uid, ancestor=True)
+
+
+def trusted_regular(path, uid, *, executable=False):
+    trusted_ancestry(path, uid)
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, uid)
+            and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID),
+            "unsafe regular file ownership, mode or symlink")
+    if executable:
+        require(info.st_mode & 0o111 and os.access(path, os.X_OK),
+                "reviewed executable is not executable")
+    return info
+
+
+def trusted_python(path, uid):
+    # Normal venvs use a symlink to a system Python. Validate each link
+    # and its ancestry, not merely the final resolved executable.
+    for _ in range(16):
+        trusted_ancestry(path, uid)
+        info = path.lstat()
+        if not stat.S_ISLNK(info.st_mode):
+            trusted_regular(path, uid, executable=True)
+            return
+        require(info.st_uid in (0, uid), "untrusted Python interpreter symlink")
+        target = Path(os.readlink(path))
+        # Do not normalize away a potentially symlinked parent.
+        path = target if target.is_absolute() else path.parent / target
+    raise Refuse("Python interpreter symlink chain exceeds bound")
+
+
+def validate_venv(venv, uid):
+    require(uid != 0, "run as a dedicated unprivileged guest user, never root")
+    try:
+        trusted_ancestry(venv, uid)
+        trusted_directory(venv, uid)
+        trusted_directory(venv / "bin", uid)
+        trusted_regular(venv / "pyvenv.cfg", uid)
+        trusted_regular(venv / "bin/activate", uid)
+        trusted_python(venv / "bin/python", uid)
+        trusted_regular(venv / "bin/vllm", uid, executable=True)
+    except OSError as exc:
+        raise Refuse("incomplete or inaccessible reviewed virtual environment") from exc
+    return venv / "bin/vllm"
+
+
+def local_model(path, uid=None):
+    if uid is None:
+        uid = os.geteuid()
+    require(path.is_absolute() and ".." not in path.parts,
+            "model must be an absolute local directory, not a Hub ID")
+    trusted_ancestry(path, uid)
+    trusted_directory(path, uid)
+    pending = [(path, 0)]
+    count = 0
+    config_present = weights_present = False
+    while pending:
+        directory, depth = pending.pop()
+        require(depth <= 32, "model directory exceeds depth bound")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                count += 1
+                require(count <= 100000, "model directory exceeds entry bound")
+                item = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    trusted_directory(item, uid)
+                    pending.append((item, depth + 1))
+                else:
+                    # Reject symlinks (including cache blob links), special
+                    # files and foreign-writable content anywhere in the tree.
+                    info = trusted_regular(item, uid)
+                    if depth == 0 and item.name == "config.json":
+                        config_present = info.st_size > 0
+                    if depth == 0 and item.suffix == ".safetensors":
+                        require(info.st_size > 0, "empty safetensors weight file")
+                        weights_present = True
+    require(config_present and weights_present,
             "local model config.json and safetensors weights required")
     return path
 
 
+def reject_loader_overrides(env):
+    require(not env.get("LD_PRELOAD") and not env.get("LD_AUDIT"),
+            "LD_PRELOAD and LD_AUDIT are not allowed in this serving example")
+
+
 def launch(args, venv, env, uid):
     require(uid != 0, "run as a dedicated unprivileged guest user, never root")
-    require(venv.is_absolute() and (venv / "pyvenv.cfg").is_file(),
-            "a reviewed Python virtual environment is required")
-    exe = venv / "bin/vllm"
-    require(exe.is_file() and os.access(exe, os.X_OK), "vLLM executable missing in selected venv")
-    model = local_model(args.model)
+    reject_loader_overrides(env)
+    exe = validate_venv(venv, uid)
+    model = local_model(args.model, uid)
     key = private_key(args.api_key_file, uid)
     require(env.get("NCCL_P2P_DISABLE", "0") == "0",
             "NCCL_P2P_DISABLE conflicts with the P2P qualification example")
     # Trusted activation may set ROCm library paths and performance tuning.
     # Preserve those, but explicitly disable unsafe server modes. Do not
     # accept arbitrary vLLM CLI additions or config-file overrides.
-    clean = dict(env)
+    clean = {k: v for k, v in env.items() if not k.startswith("PYTHON")}
     for name in ("VLLM_API_KEY", "NCCL_DEBUG_FILE", "VLLM_CONFIGURE_LOGGING",
                  "VLLM_LOGGING_CONFIG_PATH", "PYTHONPATH", "PYTHONHOME",
                  "VLLM_TORCH_PROFILER_DIR", "VLLM_RPC_BASE_PATH", "HF_TOKEN",
                  "HUGGING_FACE_HUB_TOKEN"):
         clean.pop(name, None)
     clean.update({
+        "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1",
         "VLLM_SERVER_DEV_MODE": "0", "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "0",
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "0", "VLLM_HOST_IP": "127.0.0.1",
         "VLLM_LOGGING_LEVEL": "INFO", "NCCL_P2P_DISABLE": "0",
@@ -187,6 +279,12 @@ def main():
         print("API key validated, not printed. Plan only: no GPU/runtime qualification.")
         return 0
     preflight(argv, env, sys.executable)
+    # Check structural trust again after preflight and before exec. This is
+    # not content hashing or protection against the serving UID/root.
+    validate_venv(venv, os.geteuid())
+    local_model(args.model, os.geteuid())
+    require(private_key(args.api_key_file, os.geteuid()) == key,
+            "API key changed during preflight; restart with the reviewed key")
     # execve preserves PID and process start ticks. Give the operator an
     # out-of-band identity rather than trusting a PID discovered from a port.
     print("SERVING_IDENTITY=" + identity.process_identity(os.getpid(), os.geteuid()), flush=True)
@@ -197,8 +295,13 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == "--check-venv":
+            reject_loader_overrides(os.environ)
+            validate_venv(Path(sys.argv[2]), os.geteuid())
+            sys.exit(0)
         sys.exit(main())
     except (Refuse, identity.Refuse, OSError, ValueError, subprocess.SubprocessError) as exc:
         # Never print environment dictionaries, tokens or file contents.
-        print(f"vllm-tp4: REFUSE: {exc}", file=sys.stderr)
+        message = str(exc) if isinstance(exc, (Refuse, identity.Refuse)) else type(exc).__name__
+        print(f"vllm-tp4: REFUSE: {message}", file=sys.stderr)
         sys.exit(1)
