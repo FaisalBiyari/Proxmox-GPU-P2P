@@ -274,9 +274,11 @@ def verify_vm_claims(guard, slots, selected, config_dir=None, runner=None):
 
 
 def stopped(vm):
+    require(isinstance(vm, str) and re.fullmatch(r"[1-9][0-9]{2,8}", vm), "invalid VMID")
     r = subprocess.run(["/usr/sbin/qm", "status", vm], check=True, capture_output=True,
-                       text=True, timeout=15, env={**os.environ, "LC_ALL": "C"})
-    require(r.stdout.strip() == "status: stopped", f"VM {vm}: not confirmed stopped")
+                       text=True, stdin=subprocess.DEVNULL, timeout=15,
+                       env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    require(not r.stderr and r.stdout.strip() == "status: stopped", f"VM {vm}: not confirmed stopped")
     pidfile = PID_DIR / (vm + ".pid")
     require(not pidfile.exists() and not pidfile.is_symlink(), f"VM {vm}: QEMU PID file exists")
 

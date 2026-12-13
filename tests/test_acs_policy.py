@@ -6,6 +6,7 @@ import os
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 
 SPEC = importlib.util.spec_from_file_location(
@@ -29,6 +30,21 @@ def config_bytes(cap=0x7f, ctrl=0x1d):
 
 
 class RegisterTests(unittest.TestCase):
+    def test_stopped_uses_clean_fixed_command_and_refuses_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(a,"PID_DIR",Path(tmp)):
+            good=subprocess.CompletedProcess([],0,"status: stopped\n","")
+            with patch.object(a.subprocess,"run",return_value=good) as run:
+                a.stopped("1003")
+                self.assertEqual(run.call_args.args[0],["/usr/sbin/qm","status","1003"])
+                self.assertEqual(run.call_args.kwargs["env"],{"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+                self.assertEqual(run.call_args.kwargs["stdin"],subprocess.DEVNULL)
+                with self.assertRaises(a.Refuse):
+                    a.stopped("1003;command")
+                self.assertEqual(run.call_count,1)
+            with patch.object(a.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"status: stopped\n","warning")):
+                with self.assertRaises(a.Refuse):
+                    a.stopped("1003")
+
     def parse(self, data):
         with tempfile.TemporaryFile() as f:
             f.write(data)

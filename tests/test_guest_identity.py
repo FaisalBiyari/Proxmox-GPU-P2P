@@ -5,6 +5,8 @@ import hashlib
 import importlib.util
 import json
 import os
+import py_compile
+import stat
 from pathlib import Path
 import struct
 import subprocess
@@ -34,6 +36,59 @@ def manifest():
 
 
 class ManifestTests(unittest.TestCase):
+    def test_companion_loader_ignores_stale_bytecode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"compiler.py"
+            path.write_text("VALUE=1\n")
+            old=path.stat()
+            py_compile.compile(str(path),doraise=True)
+            path.write_text("VALUE=2\n")
+            os.utime(path,ns=(old.st_atime_ns,old.st_mtime_ns))
+            self.assertEqual(v.load_compiler(path).VALUE,2)
+
+    def test_companion_loader_refuses_symlink_hardlink_fifo_and_writable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            path=root/"compiler.py"
+            other=root/"other.py"
+            other.write_text("raise RuntimeError('must not run')\n")
+            for make in (lambda:path.symlink_to(other),lambda:os.link(other,path),
+                         lambda:os.mkfifo(path)):
+                make()
+                with self.subTest(make=make), self.assertRaises((OSError,v.Refuse)):
+                    v.load_compiler(path)
+                path.unlink()
+            path.write_text("raise RuntimeError('must not run')\n")
+            path.chmod(0o666)
+            with self.assertRaises(v.Refuse):
+                v.load_compiler(path)
+
+    def test_report_is_exclusive_private_and_refuses_unsafe_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            path=directory/"report.json"
+            v.write_report(path,"{}\n")
+            self.assertEqual(path.read_text(),"{}\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+            with self.assertRaises(FileExistsError):
+                v.write_report(path,"changed")
+            directory.chmod(0o755)
+            with self.assertRaises(v.Refuse):
+                v.write_report(directory/"other","{}\n")
+
+    def test_report_directory_sync_failure_removes_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"report.json"
+            real_sync=os.fsync
+            def fail_dir(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("injected report directory sync failure")
+                real_sync(fd)
+            with patch.object(v.os,"fsync",side_effect=fail_dir):
+                with self.assertRaisesRegex(OSError,"report directory sync"):
+                    v.write_report(path,"{}\n")
+            self.assertFalse(path.exists())
+
     def test_generated_profile_contract(self):
         m = manifest()
         self.assertEqual(v.parse_manifest(m, COMP), m)
@@ -177,7 +232,9 @@ class GuestTests(unittest.TestCase):
         self.write_resources(d, rows)
 
     def runner(self, argv, **kwargs):
-        self.assertEqual(argv, ["dmesg", "--color=never"])
+        self.assertEqual(argv, ["/usr/bin/dmesg", "--color=never"])
+        self.assertEqual(kwargs["env"], {"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+        self.assertEqual(kwargs["stdin"],subprocess.DEVNULL)
         self.assertTrue(kwargs["check"])
         if self.log_error:
             raise self.log_error

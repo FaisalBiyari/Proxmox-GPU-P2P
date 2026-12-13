@@ -34,6 +34,8 @@ ACS = "/usr/local/sbin/acs-clear.sh"
 GENERATOR = "/usr/local/sbin/gen-vm-args.py"
 BUNDLES = Path("/etc/proxmox-gpu-p2p")
 CONFIG_MAX = 256 * 1024
+COMMAND_MAX = 4 * 1024 * 1024
+COMMAND_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 BDF = re.compile(r"(?:(?P<domain>[0-9a-f]{4}):)?(?P<bus>[0-9a-f]{2}):(?P<slot>[0-9a-f]{2})(?:\.(?P<func>[0-7]))?", re.I)
 VMID = re.compile(r"[1-9][0-9]{2,8}")
 
@@ -361,11 +363,15 @@ def validate_claims(vmid, refs, slots):
 def run(argv):
     # Check exit codes and use bounded commands. In particular, a failed
     # qm status/config or ACS helper must never turn into a successful start.
+    require(argv and (argv[0] in (QM, ACS, "/usr/bin/systemctl", "/usr/bin/findmnt")
+                     or argv[:3] == ["/usr/bin/python3", "-I", GENERATOR]),
+            "unexpected privileged guard command")
     result = subprocess.run(argv, check=True, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL,
                             timeout=180 if argv[0] == ACS else 90 if GENERATOR in argv[:3] else 30,
-                            env={**os.environ, "LC_ALL": "C"})
-    if result.stderr:
-        print(result.stderr.rstrip(), file=sys.stderr)
+                            env=COMMAND_ENV)
+    require(not result.stderr and len(result.stdout) <= COMMAND_MAX,
+            "unexpected or oversized privileged command output; review offline")
     return result.stdout
 
 

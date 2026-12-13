@@ -3,7 +3,6 @@
 """Read-only verification of one reviewed AMD GPU P2P guest deployment."""
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ import struct
 import stat
 import subprocess
 import sys
+import types
 import uuid
 
 PCI = Path("/sys/bus/pci/devices")
@@ -28,6 +28,7 @@ BAD = 0x30000000
 FIELDS = {"bus", "vendor", "device", "class", "db_bar", "bar0", "size0",
           "doorbell", "db_size", "lo", "hi"}
 MANIFEST_MAX = 128 * 1024
+SOURCE_MAX = 4 * 1024 * 1024
 LOG_MAX = 64 * (1 << 20)
 ERRORS = re.compile(
     r"beyond doorbell aperture|(?:psp|amdgpu|kfd).*(?:\bkdb\b.*(?:fail|error|timed out)|"
@@ -50,12 +51,45 @@ def require(ok, reason):
         raise Refuse(reason)
 
 
+def trusted_directory(path, private=False):
+    uid = os.geteuid()
+    require(path.is_absolute() and ".." not in path.parts, "canonical absolute directory required")
+    for parent in [path, *path.parents]:
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, uid)
+                and (not st.st_mode & 0o022 or uid != 0 and parent != path
+                     and st.st_uid == 0 and st.st_mode & stat.S_ISVTX),
+                f"unsafe verifier directory: {parent}")
+    if private:
+        st = path.lstat()
+        require(st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700,
+                "report directory must be private and owned by the verifier user (0700)")
+
+
+def file_snapshot(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def load_compiler(path):
+    trusted_directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.geteuid()) and
+                st.st_nlink == 1 and not st.st_mode & 0o7022 and 0 < st.st_size <= SOURCE_MAX,
+                "unsafe profile compiler companion")
+        raw = f.read(SOURCE_MAX + 1)
+        require(len(raw) == st.st_size and file_snapshot(st) == file_snapshot(os.fstat(f.fileno())),
+                "profile compiler changed while reading")
+    module = types.ModuleType("rom_profile")
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module
+
+
 def compiler():
-    path = Path(__file__).resolve().with_name("compile-rom-profile.py")
-    spec = importlib.util.spec_from_file_location("rom_profile", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_compiler(Path(__file__).absolute().with_name("compile-rom-profile.py"))
 
 
 def read_manifest(path, expected_digest, comp):
@@ -66,11 +100,7 @@ def read_manifest(path, expected_digest, comp):
         require(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MANIFEST_MAX,
                 "manifest must be a bounded regular file")
         data = f.read(MANIFEST_MAX + 1)
-        end = os.fstat(f.fileno())
-        def snapshot(s):
-            return (s.st_dev, s.st_ino, s.st_uid, s.st_gid, s.st_mode,
-                    s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-        require(len(data) == st.st_size and snapshot(st) == snapshot(end),
+        require(len(data) == st.st_size and file_snapshot(st) == file_snapshot(os.fstat(f.fileno())),
                 "manifest changed while reading")
     require(0 < len(data) <= MANIFEST_MAX, "empty/oversized manifest")
     require(hashlib.sha256(data).hexdigest() == expected_digest,
@@ -338,8 +368,9 @@ def kfd_snapshot(manifest, pci=PCI, kfd=KFD, drm=DRM):
 
 
 def kernel_log(runner=subprocess.run):
-    result = runner(["dmesg", "--color=never"], capture_output=True, timeout=30,
-                    check=True, env={**os.environ, "LC_ALL": "C"})
+    result = runner(["/usr/bin/dmesg", "--color=never"], capture_output=True, timeout=30,
+                    check=True, stdin=subprocess.DEVNULL,
+                    env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
     raw = result.stdout
     require(isinstance(raw, bytes) and 0 < len(raw) <= LOG_MAX and not result.stderr,
             "missing/oversized kernel log or dmesg diagnostics")
@@ -379,23 +410,42 @@ def verify(manifest, pci=PCI, kfd=KFD, drm=DRM, boot=BOOT_ID, efi=EFI, runner=su
     return {"boot_id": initial_boot, **first, "kfd": nodes, "kernel_log": log}
 
 
+def write_report(path, report):
+    trusted_directory(path.parent, private=True)
+    raw = report.encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            require(f.write(raw) == len(raw), "short guest report write")
+            f.flush()
+            os.fsync(f.fileno())
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--sha256", required=True, help="independently recorded reviewed host manifest digest")
     p.add_argument("--report", type=Path, help="optional new JSON evidence file; never overwrites")
     args = p.parse_args(argv)
     require(os.geteuid() == 0, "run as root in the guest to read config and kernel diagnostics")
-    manifest = read_manifest(args.manifest, args.sha256, compiler())
+    comp = compiler()
+    manifest = read_manifest(args.manifest, args.sha256, comp)
     result = {"version": 1, "vmid": manifest["vmid"], "manifest_sha256": args.sha256,
               **verify(manifest)}
     report = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    require(boot_id() == result["boot_id"] and read_manifest(args.manifest, args.sha256, comp) == manifest,
+            "guest boot or reviewed manifest changed before evidence publication")
     if args.report is not None:
-        fd = os.open(args.report, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(report)
-            f.flush()
-            os.fsync(f.fileno())
+        write_report(args.report, report)
     print(report, end="")
     print(f"VERIFY-IDENTITY: PASS vmid={manifest['vmid']} gpus={len(manifest['gpus'])} "
           f"boot_id={result['boot_id']}")

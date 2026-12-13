@@ -399,6 +399,22 @@ class HostTests(unittest.TestCase):
 
 
 class ConfigSnapshotTests(unittest.TestCase):
+    def test_privileged_guard_subprocess_allowlist_and_clean_environment(self):
+        with patch.object(g.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"status: stopped\n","")) as run:
+            self.assertEqual(g.run([g.QM,"status","1003"]),"status: stopped\n")
+            self.assertEqual(run.call_args.kwargs["env"],g.COMMAND_ENV)
+            self.assertEqual(run.call_args.kwargs["stdin"],subprocess.DEVNULL)
+            with self.assertRaises(g.Refuse):
+                g.run(["/tmp/qm","status","1003"])
+            with self.assertRaises(g.Refuse):
+                g.run(["/usr/bin/python3","/tmp/foreign.py"])
+            self.assertEqual(run.call_count,1)
+        for output in (subprocess.CompletedProcess([],0,"ok","warning"),
+                       subprocess.CompletedProcess([],0,"x"*(g.COMMAND_MAX+1),"")):
+            with patch.object(g.subprocess,"run",return_value=output):
+                with self.assertRaises(g.Refuse):
+                    g.run([g.QM,"status","1003"])
+
     def test_canonical_config_digest(self):
         data = g.read_config(CONFIG)
         reversed_data = dict(reversed(list(data.items())))
