@@ -259,6 +259,15 @@ class EntryPointTests(unittest.TestCase):
             with self.assertRaisesRegex(g.Refuse, "stale readiness"):
                 a.main(["--from-conf", "--check"])
 
+    def test_acs_caller_config_digest_mismatch_refused_before_pci(self):
+        with self.assertRaisesRegex(a.Refuse,"configuration differs from caller"):
+            self.run_acs(["--from-conf","--expected-config-sha256","0"*64])
+        self.run_acs(["--from-conf","--expected-config-sha256",g.config_digest(DEFAULT)])
+
+    def test_acs_config_digest_malformed_refused(self):
+        with self.assertRaisesRegex(a.Refuse,"invalid expected configuration"):
+            self.run_acs(["--from-conf","--expected-config-sha256","bad"])
+
     def test_default_acs_no_hardware(self):
         self.run_acs(["--from-conf"])
 
