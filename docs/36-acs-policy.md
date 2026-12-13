@@ -57,7 +57,12 @@ GPU BDFs. The guard scopes its call to the starting VM's set; a different
 disjoint set may keep running. Apply/restore require selected owners stopped
 and no QEMU PID file (including a dangling symlink). The selected owners
 are rechecked before every forward register operation, after readback,
-and before each rollback write. Do not race manual operations against starts, hotplug,
+and before each rollback write. The helper also checks the stable bounded
+configuration snapshot, boot identity and applicable recovery interlocks
+at those boundaries. A pre-start caller supplies its canonical configuration
+SHA-256; mismatch refuses before topology inspection or any write. If late
+configuration drift prevents safe rollback, retain the complete journal
+and stop further register writes. Do not race manual operations against starts, hotplug,
 rescans, configuration changes or other register writers. The ACS lock
 serializes ACS operations, not arbitrary QEMU or administrator activity.
 All affected devices must be idle and under the registered owner's control.
