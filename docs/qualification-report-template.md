@@ -69,8 +69,10 @@ evidence for each later boot.
 | Guest Q35 machine / RAM / address bits / reserved end | | |
 | host-map, profile, header and generated-args hashes | | |
 | Guest manifest v2 and independently recorded digest | | |
-| Build source/config/header evidence / deployed ROM digest | | |
+| Build source/config/header evidence / independently recorded build and deployed ROM digests | | |
+| Complete private bundle inventory / absence of pending markers | | |
 | Bundle / effective-command / ownership verification status | | |
+| Shared configuration digest / pre- and post-ACS bundle checks | | |
 | Host boot ID / guest boot ID | | |
 | Fresh firmware log and readback evidence | | |
 | Guest identity JSON report / kernel and KFD/DRM review | | |
