@@ -259,33 +259,69 @@ def discover(topo, port, bus_root=BUS):
                 print(f"    BAR0: {(p / 'resource').read_text().splitlines()[0]}")
 
 
-def all_vms_stopped(guard, proc=Path("/proc")):
-    for vm in sorted(p.stem for p in guard.VM_CONFIGS.iterdir()
-                     if p.suffix == ".conf" and guard.VMID.fullmatch(p.stem)):
+def stopped_vm_inventory(guard):
+    # Refuse a changing local inventory and every existing PID file, even
+    # when qm status claims the corresponding guest is stopped.
+    ids = sorted(p.stem for p in guard.VM_CONFIGS.iterdir()
+                 if p.suffix == ".conf" and guard.VMID.fullmatch(p.stem))
+    for vm in ids:
         require(guard.run([guard.QM, "status", vm]).strip() == "status: stopped",
                 f"VM {vm}: not confirmed stopped")
-    if guard.PID_DIR.exists():
-        require(guard.PID_DIR.is_dir(), "invalid QEMU PID directory")
+    if guard.PID_DIR.exists() or guard.PID_DIR.is_symlink():
+        require(guard.PID_DIR.is_dir() and not guard.PID_DIR.is_symlink(),
+                "invalid QEMU PID directory")
         require(not list(guard.PID_DIR.glob("*.pid")), "QEMU PID file exists")
+    return ids
+
+
+def qemu_executable(value):
+    name = os.path.basename(value.removesuffix(b" (deleted)"))
+    return name.startswith(b"qemu-system-") or name in (b"kvm", b"qemu-kvm", b"qemu")
+
+
+def vfio_descriptor(dest):
+    return (dest in ("/dev/vfio", "/dev/iommu") or
+            dest.startswith(("/dev/vfio/", "/dev/vfio ", "/dev/iommu ",
+                             "anon_inode:[vfio", "anon_inode:[iommufd",
+                             "anon_inode:vfio", "anon_inode:iommufd")))
+
+
+def scan_processes(proc):
     for process in proc.iterdir():
-        if not process.name.isdecimal():
+        if not re.fullmatch(r"[1-9][0-9]*", process.name):
             continue
         try:
             args = (process / "cmdline").read_bytes().split(b"\0")
-            executable = os.path.basename(args[0])
-            require(not (executable.startswith(b"qemu-system-") or executable in (b"kvm", b"qemu-kvm")),
-                    f"QEMU process {process.name} exists")
+            require(not qemu_executable(args[0]), f"QEMU process {process.name} exists")
+            # argv[0] is not a trustworthy executable identity. Also check
+            # the kernel's executable symlink, including deleted binaries.
+            try:
+                exe = os.fsencode(os.readlink(process / "exe"))
+            except FileNotFoundError:
+                # Kernel threads and exited/zombie processes may lack exe;
+                # a nonempty cmdline with no executable is uncertain.
+                require(not args[0] or not process.exists(),
+                        f"cannot establish executable of PID {process.name}")
+            else:
+                require(not qemu_executable(exe), f"QEMU process {process.name} exists")
             for fd in (process / "fd").iterdir():
                 try:
                     dest = os.readlink(fd)
                 except FileNotFoundError:
                     continue
-                require(not (dest.startswith("/dev/vfio/") or dest == "/dev/iommu" or
-                             dest.startswith("/dev/iommu ") or dest.startswith("anon_inode:[vfio") or
-                             dest.startswith("anon_inode:[iommufd")),
+                require(not vfio_descriptor(dest),
                         f"VFIO/IOMMU device open by PID {process.name}")
         except (FileNotFoundError, ProcessLookupError):
-            continue
+            # A process may legitimately exit during enumeration. Missing
+            # evidence for a still-present process is not proof it is idle.
+            require(not process.exists(), f"incomplete process inspection for PID {process.name}")
+
+
+def all_vms_stopped(guard, proc=Path("/proc")):
+    initial = stopped_vm_inventory(guard)
+    scan_processes(proc)
+    require(stopped_vm_inventory(guard) == initial,
+            "local VM inventory changed during idle verification")
 
 
 def atomic_json(path, payload):
