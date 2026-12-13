@@ -183,10 +183,14 @@ Retain compiler output and binary SHA-256. Follow
 | Small smoke | 4 GPUs, 1 MiB, iters 1, warmup 0 | 12 pairs, 36 verified, 36 timed, wrong=0 |
 | Full | 4 GPUs, 512 MiB, iters 3, warmup 1 | 12 pairs, 144 verified, 108 timed, wrong=0 |
 
-Use set -o pipefail when recording with tee; retain the actual exit
-status. Check every pair, transfer mode, verified trial and final PASS.
-Compare printed HIP PCI BDFs (normalize to canonical BDFs) to the
-reviewed manifest, not GPU ordinals. Save per-pair min/median/max
+Use the manifest-bound peer3-run.py invocation for each guest run;
+require exit 0, PEER3 EVIDENCE PASS, the v2 receipt and its matching raw
+log SHA-256. The runner passes the exact reviewed BDF set and checks every
+pair, mode, trial, final PASS, timing/rates and summary. Preserve the
+independently recorded binary digest and host manifest digest. Repeat
+full guest PCI/KFD/kernel verification after the run, compare identities
+and boot to the pre-run report, and independently compare printed HIP
+PCI BDFs to the reviewed manifest, not GPU ordinals. Save per-pair min/median/max
 bandwidth for copy, SM-store and SM-load, not only the fastest result.
 Repeat the full run with a second reviewed seed to expose stale-data
 errors. For 4 GPUs, the default full run performs about 288 GiB of
