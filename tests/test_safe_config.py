@@ -202,7 +202,7 @@ class EntryPointTests(unittest.TestCase):
     def run_recovery(self, args):
         with patch.object(r, "CONF", self.path), patch.object(r, "STATE", self.state), \
              patch.object(r.os, "geteuid", return_value=0), \
-             patch.object(r, "load", side_effect=[g, a]), \
+             patch.object(r, "load", side_effect=[g, g, a]), \
              patch.object(g, "host_lock", side_effect=contextlib.nullcontext), \
              patch.object(a, "locked_state", side_effect=contextlib.nullcontext), \
              patch.object(g, "secure_open", side_effect=lambda path, flags: os.open(path, flags)), \
@@ -283,6 +283,42 @@ class EntryPointTests(unittest.TestCase):
 
     def test_default_recovery_no_hardware(self):
         self.run_recovery([])
+
+    def test_disabled_apply_invalidates_ready_but_dry_run_preserves_it(self):
+        ready = self.state / r.READY
+        ready.write_text("previous receipt")
+        self.run_recovery(["--dry-run"])
+        self.assertTrue(ready.exists())
+        self.run_recovery([])
+        self.assertFalse(ready.exists())
+
+    def test_recovery_loads_current_companions_under_host_lock(self):
+        held = False
+        calls = []
+
+        @contextlib.contextmanager
+        def lock():
+            nonlocal held
+            held = True
+            try:
+                yield
+            finally:
+                held = False
+
+        def load_current(path, name):
+            calls.append((path, held))
+            return a if path == r.ACS else g
+
+        with patch.object(r, "CONF", self.path), patch.object(r, "STATE", self.state), \
+             patch.object(r.os, "geteuid", return_value=0), \
+             patch.object(r, "load", side_effect=load_current), \
+             patch.object(g, "host_lock", side_effect=lock), \
+             patch.object(a, "locked_state", side_effect=contextlib.nullcontext), \
+             patch.object(g, "secure_open", side_effect=lambda path, flags: os.open(path, flags)), \
+             patch.object(g, "require_no_rescan_failure"), \
+             patch.object(a, "Topology", side_effect=AssertionError("must not access PCI")):
+            r.main([])
+        self.assertEqual(calls, [(r.GUARD, False), (r.GUARD, True), (r.ACS, True)])
 
     def test_empty_recovery_check_refused(self):
         with self.assertRaises(r.Refuse):
