@@ -117,6 +117,38 @@ ROM variants matched their same-run rebuilds; public artifact uploads
 were skipped. Physical qualification and historical distribution
 blockers are unchanged.
 
+## Batch 4: guest identity and collective evidence (part A)
+
+Stage 0's source-level remediation passed all eight qualification jobs
+at ea9582825132002c002b0a95708d3a56965c9706 in run 49035870225,
+with 313 Python tests, zero skips and no public test ROM uploads.
+Administrator archive/withdrawal, history review and governance remain
+separate outstanding work; see [Stage 0](50-public-exposure.md).
+
+The guest verifier refuses noncanonical/out-of-range KFD node identifiers
+and a zero boot ID, checks BIOS mode again, and repeats kernel diagnostics
+after PCI/KFD readback. No new hardware writes or performance changes.
+The snapshots remain non-atomic and require controlled device lifecycle.
+
+Collective v2 evidence enforces exact rank/configuration and runtime
+metadata, strict numeric/Boolean types, consistent boot and directory,
+complete visibility/tuning keys, and no duplicate/nonfinite JSON control
+records. UUIDs must all be available and case-insensitively distinct or
+all unavailable (some ROCm PyTorch versions lack this attribute). The
+transport audit now requires the exact reviewed guest manifest plus its
+independent host digest; it checks the observed packed PCI set against
+the manifest, the original log directory, current boot and evidence-device
+prefix. The packing follows RCCL 6.4.3/develop busIdToInt64. An older
+version-1 receipt is not accepted; repeat the run, never edit a receipt.
+These checks are not an independent HIP PCI query, a cryptographic
+attestation, physical routing proof, or proof against privileged replay.
+
+Five guest and ten collective tests add 15 cases; the CI floors now
+require 328 Python tests (305 ordinary, 23 root). Check the actual final
+candidate run; a coverage floor alone is not a passing test result.
+HIP asynchronous cleanup, vLLM credential/readiness, other lifecycle
+interlocks and further source review remain open for subsequent batches.
+
 ## Migration and constraints
 
 The strengthened checks are intentionally fail-closed. Inspect actual
