@@ -349,7 +349,9 @@ def locked_state(directory=STATE):
         os.close(fd)
 
 
-def execute(ios, owners, journal, mode, check_stopped=stopped):
+def execute(ios, owners, journal, mode, check_stopped=stopped, recheck=None):
+    recheck = (lambda: None) if recheck is None else recheck
+    recheck()
     require(mode in ("apply", "restore", "check", "dry-run"), "invalid ACS operation")
     changes, baseline = [], dict(journal.records)
     for bdf, io in sorted(ios.items()):
@@ -381,11 +383,14 @@ def execute(ios, owners, journal, mode, check_stopped=stopped):
         print(f"{bdf}: {current:04x} -> {desired:04x} ({mode})")
         changes.append((io, current, desired))
     if mode == "check":
+        recheck()
         require(all(before == after for _, before, after in changes), "ACS policy mismatch")
         return
     if mode == "dry-run":
+        recheck()
         return
     def check_owners():
+        recheck()
         for vm in sorted(set(owners.values())):
             check_stopped(vm)
     check_owners()
@@ -428,6 +433,7 @@ def execute(ios, owners, journal, mode, check_stopped=stopped):
                          "keep VMs stopped, retain journal") from exc
         raise Refuse(f"ACS failed: {exc}; attempted changes rolled back") from exc
     if mode == "restore":
+        recheck()
         for bdf in ios:
             del journal.records[bdf]
         journal.save()
@@ -452,7 +458,7 @@ def load_guard():
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     scope = p.add_mutually_exclusive_group(required=True)
     scope.add_argument("--from-conf", action="store_true")
     scope.add_argument("--gpus", help="comma-separated BDFs select their entire owner sets")
@@ -460,8 +466,11 @@ def main(argv=None):
     for name in ("discover", "dry-run", "check", "restore"):
         op.add_argument("--" + name, action="store_true")
     p.add_argument("--verbose", action="store_true", help="compatibility; plans always printed")
+    p.add_argument("--expected-config-sha256", help="require the canonical configuration snapshot observed by the caller")
     args = p.parse_args(argv)
     require(os.geteuid() == 0, "ACS manager requires root")
+    require(args.expected_config_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", args.expected_config_sha256),
+            "invalid expected configuration SHA-256")
     # Serialize the configuration snapshot with installer and recovery.
     # The caller must still exclude external VM starts and configuration edits.
     with locked_state():
@@ -470,19 +479,32 @@ def main(argv=None):
 
 def scoped_request(args):
     guard = load_guard()
-    with os.fdopen(safe_fd(CONF, os.O_RDONLY), "r") as f:
-        data = guard.read_config(f.read())
+    def read_config():
+        return guard.read_config_fd(safe_fd(CONF, os.O_RDONLY))
+    data = read_config()
+    require(args.expected_config_sha256 is None or guard.config_digest(data) == args.expected_config_sha256,
+            "configuration differs from caller snapshot")
+    boot = guard.boot_id()
     owners, slots, pattern = guard.validate_config(data)
     requested = set(owners) if args.from_conf else addresses(args.gpus.replace(",", " "))
     sets = select_sets(owners, requested)
     mode = "restore" if args.restore else "check" if args.check else "dry-run" if args.dry_run else "apply"
+    def recheck():
+        require(read_config() == data and guard.boot_id() == boot,
+                "configuration or boot changed during ACS operation; retain journal")
+        if not args.discover and mode in ("apply", "check", "restore"):
+            guard.require_no_rescan_failure(STATE)
+        if sets and not args.discover and mode in ("apply", "check"):
+            guard.require_rescan_ready(data, PCI, STATE)
+
     if not sets:
         require(args.from_conf and not owners and mode == "apply" and not args.discover,
                 "no configured GPU set selected; nothing to qualify or restore")
         # An empty config is inert, not permission to forget a prior mutation.
         guard.require_no_rescan_failure(STATE)
-        require(not Journal(STATE, guard.boot_id()).records,
+        require(not Journal(STATE, boot).records,
                 "empty registry with outstanding ACS journal; restore using the original config")
+        recheck()
         print("ACS: unconfigured; no PCI changes")
         return
     if not args.discover and mode in ("apply", "check"):
@@ -493,6 +515,7 @@ def scoped_request(args):
         guard.require_no_rescan_failure(STATE)
     if not args.discover and mode in ("apply", "check"):
         guard.require_rescan_ready(data, PCI, STATE)
+    recheck()
     topo = Topology()
     for gpu in set().union(*sets.values()):
         require(gpu in topo.paths, f"configured GPU {gpu} absent")
@@ -501,8 +524,9 @@ def scoped_request(args):
         require(pattern.fullmatch(ids), f"{gpu}: GPU ID mismatch")
     approved = plan(topo, data, sets, owners, discover=args.discover)
     if args.discover:
+        recheck()
         return
-    journal = Journal(STATE, Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    journal = Journal(STATE, boot)
     require(all(isinstance(rec, dict) and rec.get("owner") in set(owners.values())
                 for rec in journal.records.values()),
             "ACS journal contains an owner absent from the registry; restore original config")
@@ -516,7 +540,7 @@ def scoped_request(args):
             io = BridgeIO(topo, b, writable=mode in ("apply", "restore"))
             stack.callback(io.close)
             ios[b] = io
-        execute(ios, approved, journal, mode)
+        execute(ios, approved, journal, mode, recheck=recheck)
 
 
 if __name__ == "__main__":
