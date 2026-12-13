@@ -125,6 +125,8 @@ DMA engine. Never use this as evidence of tenant isolation.
 | Model revision / weight manifest digest / reviewed code trust | | | |
 | Dtype / TP / memory utilization / context / concurrency | | | |
 | Exact ROCm/vLLM environment and workload parameters | | | |
+| Reviewed model/runtime hashes and structural path checks | | | |
+| Trusted launch identity / same boot and accepted socket ownership | | | |
 | Authentication check / valid known inference | | | |
 | Serving communicator transport review | | | |
 | TTFT / decode tok/s / aggregate tok/s / peak VRAM | | | |
