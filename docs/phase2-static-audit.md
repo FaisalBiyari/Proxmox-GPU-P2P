@@ -260,9 +260,49 @@ Sixteen new Python tests raise the required floor to 389 (362 ordinary,
 27 root). The native CPU contract checks exact-set and ordinal drift
 refusals, and the Python auditor consumes the actual shared C++ fixture
 log in CI. The HIP build gate checks the new required CLI options.
-Check the final run; the floor does not establish execution success.
+Final run 49076129995 at a2475bb0f04c6022995eefcb9cbe7525c308561f
+passed all eight jobs and 389 Python regressions without skips.
 Direct count-only invocations and previous log formats cannot qualify
 this revision. Follow the updated raw validation ladder and private report.
+
+## Batch 5: deployment bundle and cross-component integrity (part B)
+
+The privileged generator validates root-controlled companion ancestry and
+opens bounded nonblocking regular descriptors, compiles the checked bytes
+directly, and never falls back from a missing installed guard to an
+unrelated source checkout. Generation, sealing and explicit effective
+command inspection share the host-then-ACS lock order. Verification
+shares the ACS lock without reacquiring a hook-held host lock; reload the
+current companions under that lock.
+
+Bundle creation is exclusive and private (0700 directory, 0600 files),
+uses a durable .bundle-pending marker, syncs each file and directory,
+and validates all file bytes, inventory, boot/configuration, PCI map
+and stopped VM before publication. Sealing requires the independently
+recorded reviewed build SHA-256 and an exact-size stable ROM read. The
+separate .seal-pending marker gates publication; recheck ROM and bundle
+before removing it. Detected interruption or final directory sync failure
+retains or attempts to restore pending. Verification refuses incomplete
+and extra members, unsafe modes, unbounded reads, unstable metadata and
+PCI drift; build evidence must be stored separately. Preserve failures
+and regenerate rather than deleting markers. Existing complete seals
+retain their format and require independent build reconciliation.
+
+The guard, generator, ACS and BAR recovery share bounded configuration
+descriptor reads. Pre-start passes a canonical parsed-config digest to
+both helpers. ACS checks configuration, boot, recovery readiness and
+owner state at mutation/rollback boundaries. The guard rechecks its
+snapshot and verifies the deployment again after ACS before PASS;
+a late refusal retains any journal, not an automatic extra mutation.
+
+Nineteen generator tests, six guard tests, two ACS cases and two safe
+configuration entrypoint cases raise the Python floor to 418 (391 ordinary,
+27 root). The earlier partial candidate passed its Python suite; check
+the final exact candidate CI for execution evidence. No physical PCI
+writes or VM startups have been performed. These are cooperative locks
+and non-atomic snapshots, not lifetime exclusion or protection against
+privileged external writers. Further source-loader and filesystem fault
+review and RCCL pre-collective manifest binding remain open.
 
 ## Migration and constraints
 
