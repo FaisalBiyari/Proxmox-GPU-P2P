@@ -24,7 +24,7 @@ MINIMUM = {
     "test_public_evidence": 9,
     "test_peer3_evidence": 16,
     "test_rccl_validation": 38,
-    "test_rom_evidence": 20,
+    "test_rom_evidence": 22,
     "test_rom_arithmetic": 5,
     "test_rom_regions": 8,
     "test_rom_profile": 7,

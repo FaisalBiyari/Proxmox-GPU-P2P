@@ -39,9 +39,11 @@ def sources(variant, binary):
         "src/fw/pciinit.c": b"fixture modified source",
         "scripts/buildversion.py": b"fixture",
     }
-    tracked = [{"path": k, "sha256": hashlib.sha256(val).hexdigest(),
-                "text": True, "notice_matches": []}
-               for k, val in upstream.items()]
+    tracked = []
+    for k, val in upstream.items():
+        is_text, matches = v.notice_lines(PROJECT_BYTES, val)
+        tracked.append({"path": k, "sha256": hashlib.sha256(val).hexdigest(),
+                        "text": is_text, "notice_matches": matches})
     result = {"seabios/" + k: val for k, val in upstream.items()}
     result.update({
         "seabios/src/fw/p2p-profile.h": b"#define P2P_PROFILE_ENABLED " +
@@ -294,6 +296,31 @@ class EvidenceTests(unittest.TestCase):
             v.verify(self.pkg,PROJECT,"123","1",PROJECT_BYTES,self.expected)
         with self.assertRaisesRegex(ValueError,"nonfinite"):
             v.decode_json(b'{"x":NaN}')
+
+    def test_pinned_tree_listing_binds_every_blob(self):
+        raw=b"source\n"
+        sha=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+        record=f"100644 blob {sha}\tfile.c".encode()+b"\0"
+        v.verify_export_objects(record,{"file.c":raw})
+        for listing,files in ((record,{"file.c":b"changed"}),(record,{}),
+                              (record+record,{"file.c":raw}),
+                              (record.replace(b"100644",b"120000"),{"file.c":raw}),
+                              (record[:-1],{"file.c":raw})):
+            with self.subTest(listing=listing), self.assertRaises(ValueError):
+                v.verify_export_objects(listing,files)
+
+    def test_omitted_or_fabricated_notice_line_refused(self):
+        data=self.archives["disabled"]
+        inventory=json.loads(data["build-evidence/upstream-notices.json"])
+        entry=next(e for e in inventory["files"] if e["path"]=="COPYING")
+        self.assertTrue(entry["notice_matches"])
+        original=entry["notice_matches"]
+        for matches in ([],original+[{"line":99999,"text":"invented"}]):
+            entry["notice_matches"]=matches
+            data["build-evidence/upstream-notices.json"]=json.dumps(inventory).encode()
+            self.make_archive("disabled")
+            with self.assertRaisesRegex(ValueError,"notice line evidence"):
+                self.create()
 
     def test_source_inventory_requires_every_file(self):
         del self.archives["disabled"]["seabios/Makefile"]

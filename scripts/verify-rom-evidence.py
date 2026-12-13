@@ -245,11 +245,46 @@ def project_snapshot(root, project):
     return files
 
 
+def verify_export_objects(tree_listing, original):
+    """git archive must cover every committed ordinary file and exact blob."""
+    require(tree_listing.endswith(b"\0"), "incomplete pinned tree listing")
+    expected = {}
+    for row in tree_listing[:-1].split(b"\0"):
+        metadata, sep, name = row.partition(b"\t")
+        fields = metadata.decode("ascii").split(" ")
+        require(sep and len(fields) == 3 and fields[0] in ("100644", "100755")
+                and fields[1] == "blob" and COMMIT.fullmatch(fields[2]),
+                "unsupported pinned source tree object")
+        rel = name.decode("utf-8")
+        require(canonical_member(rel) == rel and rel not in expected,
+                "invalid or duplicate pinned source path")
+        expected[rel] = fields[2]
+    require(0 < len(expected) <= MAX_MEMBERS and set(original) == set(expected),
+            "pinned archive does not include every committed source file")
+    for name, raw in original.items():
+        blob = hashlib.sha1(b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest()
+        require(blob == expected[name], f"pinned export blob mismatch: {name}")
+
+
+def notice_lines(project_files, raw):
+    # Execute only the exact trusted project module, never archive code.
+    audit = types.ModuleType("reviewed_notice_inventory")
+    exec(compile(project_files["scripts/audit-firmware-notices.py"],
+                 "reviewed notice inventory", "exec"), audit.__dict__)
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        return False, []
+    return True, [{"line": i, "text": line.strip()} for i, line in enumerate(lines, 1)
+                  if audit.NOTICE.search(line)]
+
+
 def reconstruct_sources(upstream, project_files):
     require(git(upstream, "rev-parse", "HEAD").decode("ascii").strip() == BASE,
             "independent SeaBIOS checkout must be at the pinned commit")
     # Use committed objects, not the checkout's mutable source bytes.
     original = tar_files(git(upstream, "archive", "--format=tar", BASE))
+    verify_export_objects(git(upstream, "ls-tree", "-r", "-z", BASE), original)
     patch = project_files["patches/seabios/0001-pciinit-P2P-identity-BAR-placement.patch"]
     with tempfile.TemporaryDirectory(prefix="p2p-source-audit-") as tmp:
         root = Path(tmp)
@@ -298,17 +333,11 @@ def source_archive(raw, variant, project, binary, project_files, expected_source
         require(name not in sources and name in files, "duplicate/missing upstream source")
         require(digest(files[name])["sha256"] == entry["sha256"],
                 f"upstream source hash mismatch: {name}")
-        try:
-            lines = files[name].decode("utf-8").splitlines()
-        except UnicodeDecodeError:
-            lines = None
-        require(entry["text"] == (lines is not None), "incorrect notice text classification")
-        previous = 0
-        for match in entry["notice_matches"]:
-            require(lines is not None and isinstance(match, dict) and set(match) == {"line", "text"}
-                    and type(match["line"]) is int and previous < match["line"] <= len(lines)
-                    and match["text"] == lines[match["line"]-1].strip(), "invalid notice line evidence")
-            previous = match["line"]
+        text, matches = notice_lines(project_files, files[name])
+        require(entry["text"] is text and all(isinstance(match, dict)
+                    and set(match) == {"line", "text"} and type(match["line"]) is int
+                    and isinstance(match["text"], str) for match in entry["notice_matches"])
+                and entry["notice_matches"] == matches, "incorrect or incomplete notice line evidence")
         sources.add(name)
     require(sources == {"seabios/" + name for name in expected_sources["tracked"]},
             "missing upstream tracked source")
