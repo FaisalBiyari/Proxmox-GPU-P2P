@@ -36,8 +36,10 @@ revision; see [../COMPATIBILITY.md](../COMPATIBILITY.md).
    expected rank count via single-node torchrun and a fresh private log
    directory. Require `RCCL NUMERICAL PASS`, every word on every rank in
    every trial verified, and launcher exit 0. Then run the separate
-   `rccl-transport.py` audit and require `RCCL TRANSPORT EVIDENCE PASS`.
-   Compare reported PCI identities to the guest bundle, review bandwidth
+   manifest-bound `rccl-transport.py` audit in the same guest boot and
+   original run directory (see [44-rccl-validation.md](44-rccl-validation.md))
+   and require `RCCL TRANSPORT EVIDENCE PASS`. Compare reported PCI
+   identities to the guest bundle, review bandwidth
    against the hardware baseline and verify actual route evidence. A log
    match or normalized busbw alone is not proof of physical routing.
 
