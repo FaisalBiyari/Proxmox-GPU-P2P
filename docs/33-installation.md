@@ -68,9 +68,19 @@ snapshots old and new file contents, writes a persistent pending marker,
 atomically replaces individual files, reloads systemd, and clears the
 marker only after rechecking the complete installed file inventory, exact
 snapshot hashes/modes, metadata and transaction head. Each write is
-preceded by a fresh destination and source snapshot check. Duplicate
-metadata keys and inconsistent predecessor snapshots are refused. Multiple files are NOT an
-atomic filesystem transaction. Do not resume VM operation during changes.
+preceded by a fresh destination and source snapshot check. Recheck the
+maintenance conditions, exact pending marker and expected head before
+each file operation, around daemon-reload and before clearing pending.
+Incomplete/duplicate systemd properties and changed file metadata are
+refused. Rollback and recover also recheck that project hooks/raw args
+remain detached. Install, rollback and recover invalidate any previous
+BAR readiness receipt after establishing the pending interlock; fresh
+recovery qualification is required before using enabled BAR recovery.
+If final pending unlink succeeds but directory sync fails, attempt to
+restore the original marker and fail. Permanent filesystem errors may
+make the interlock unreliable; keep the host offline. Duplicate metadata
+keys and inconsistent predecessor snapshots are refused. Multiple files
+are NOT an atomic filesystem transaction. Do not resume VM operation during changes.
 The marker lives at /var/lib/proxmox-gpu-p2p/installer/pending.json; the
 updated guard and service units refuse operation while it exists. Older
 or unhooked deployments may not enforce this interlock; maintain external
@@ -110,7 +120,8 @@ a kernel-blocked process or device operation has terminated.
 
 After a controlled boot inspect both unit logs/status and run the
 appropriate explicit --check operations before enabling managed guest
-autostart. Keep in mind that rescan-ready is boot/config-bound, and
+autostart. Keep in mind that rescan-ready is boot/config-bound and invalidated
+by installer file transactions, and
 the hook independently checks ACS and the sealed bundle.
 
 ## 4. Roll back or decommission
