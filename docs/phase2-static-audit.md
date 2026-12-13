@@ -186,9 +186,46 @@ GPU-memory and HTTP port settings, as well as reviewed ROCm tuning.
 
 Fourteen new Python cases raise the mandatory total to 342 (319 ordinary,
 23 root). Check the final candidate CI results; this count alone is not
-execution evidence. Additional HIP evidence, host recovery/lifecycle
-interlocks, durability fault injection and further source review remain
-open.
+execution evidence. The Part C consolidated run 49071793336 at
+649e66f358fdadf7f6ecf6d3a76bb6690eed1cb1 passed Python, installer,
+RCCL contract, native HIP compilation, peer3 CPU and firmware jobs;
+the Gloo job was cancelled when superseded, so no full pass is claimed.
+
+### Batch 4: host recovery and lifecycle interlocks (part D)
+
+The recovery idle check now re-reads local VM status and inventory,
+checks the executable symlink as well as argv[0], recognizes additional
+VFIO/IOMMU descriptor forms, and rejects missing inspection evidence for
+a still-present process. Recovery apply (including no-op qualification)
+requires active pmxcfs and an idle host. After the durable attempt marker,
+recheck the complete PCI plan, resource baseline, idle state, boot and
+configuration before removal. Verify the final idle/resource state again.
+Preserve both errors if removal and the single scoped rescan fail. Final
+readiness publication failure invalidates ready and attempts to restore
+pending evidence. Disabled apply and file transactions invalidate old
+readiness. The guard reads only bounded private readiness records with
+unique JSON keys. The recovery and ACS installed companion loaders compile
+the exact bytes from validated nonblocking descriptors rather than reopen
+paths or use cached bytecode.
+
+The installer rechecks maintenance, marker and head at each operation
+boundary, around daemon-reload and before completion. Reject incomplete or
+duplicate systemd properties; check for source metadata changes during
+reads. Rollback/recovery recheck attached hooks/raw args. Invalidate old
+BAR readiness only after creating pending; a final marker unlink/fsync
+failure attempts to restore pending. ACS journal parsing rejects ambiguous
+keys/versions/metadata; selected owners must remain stopped before each
+operation and rollback. Late activity or uncertain rollback stops further
+register writes and retains journal evidence. No changes to the ACS bit
+mask, approved topology, scoped rescan policy or performance settings.
+
+Eighteen new recovery cases, six installer cases (four root fixtures),
+and five ACS cases increase the mandatory Python coverage floor to 371
+(344 ordinary, 27 root). Check the actual final candidate run. Snapshots
+and locks are not atomic PVE startup exclusion. Permanent storage errors,
+process death at a commit boundary, other writers, kernel consumers and
+physical PCI behavior remain outside these offline guarantees. Further
+lifecycle, firmware simulation, evidence and source review remain open.
 
 ## Migration and constraints
 
