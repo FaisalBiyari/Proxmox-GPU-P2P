@@ -7,7 +7,7 @@ import os
 import socket
 import sys
 
-from rccl_validation import (check_metadata, config, exclusive_text, gather,
+from rccl_validation import (check_metadata, config, current_boot_id, exclusive_text, gather,
                              launch_identity, parser, private_dir, require,
                              run_trials, summary, valid_config, VISIBILITY, TUNING)
 
@@ -18,6 +18,7 @@ def main(argv=None):
     valid_config(c)
     rank = launch_identity(os.environ, c["ranks"])
     directory = private_dir(args.log_dir)
+    boot = current_boot_id()
     require(not (directory / "numerical.json").exists(), "run directory already contains a receipt")
     log = directory / f"rank-{rank}.log"
     # Exclusive reservation prevents stale log reuse. RCCL opens this file itself.
@@ -45,7 +46,7 @@ def main(argv=None):
     require(run_id and run_id != "none", "use torchrun --standalone --nnodes=1")
     record = {"rank": rank, "local_rank": rank, "visible_count": torch.cuda.device_count(),
               "pid": os.getpid(), "host": socket.gethostname(), "run_id": run_id,
-              "log_dir": str(directory),
+              "log_dir": str(directory), "boot_id": boot,
               "config": c, "device": str(prop.name),
               "uuid": str(getattr(prop, "uuid", "") or ""),
               "runtime": {"torch": str(torch.__version__), "hip": str(torch.version.hip),
@@ -66,13 +67,14 @@ def main(argv=None):
         results = run_trials(torch, dist, group, device, lambda: torch.cuda.synchronize(device),
                              rank, c)
     stats = summary(results, c)
+    require(current_boot_id() == boot, "guest boot identity changed during the run")
     # Normal teardown is collective and checked. On failure, propagate a
     # nonzero worker exit; torchrun must terminate peers (no retry/restart).
     dist.destroy_process_group(group)
     dist.barrier()
     dist.destroy_process_group()
     if rank == 0:
-        report = {"version": 1, "kind": "rocm-rccl-fp32-sum", "config": c,
+        report = {"version": 2, "kind": "rocm-rccl-fp32-sum", "config": c,
                   "ranks": metadata, "trials": results, "summary": stats,
                   "transport": "NOT_VERIFIED"}
         exclusive_text(directory / "numerical.json",
@@ -81,8 +83,9 @@ def main(argv=None):
         print(f"RCCL NUMERICAL PASS ranks={c['ranks']} verified_trials={len(results)} "
               f"timed_trials={c['iters']} words_per_rank={c['size_mib']*(1<<20)//4} "
               "wrong=0 transport=NOT_VERIFIED", flush=True)
-        print(f"After torchrun exits 0, verify transport: python3 scripts/rccl-transport.py --log-dir {directory}",
-              flush=True)
+        print("After torchrun exits 0, run the manifest-bound transport audit "
+              "with the reviewed guest manifest and independent host SHA-256; "
+              "see docs/44-rccl-validation.md.", flush=True)
     return 0
 
 
