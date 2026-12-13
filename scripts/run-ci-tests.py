@@ -27,7 +27,7 @@ MINIMUM = {
     "test_rom_arithmetic": 5,
     "test_rom_regions": 8,
     "test_rom_profile": 7,
-    "test_safe_config": 28,
+    "test_safe_config": 30,
     "test_vllm_serve": 27,
     "test_vm_guard": 37,
 }
