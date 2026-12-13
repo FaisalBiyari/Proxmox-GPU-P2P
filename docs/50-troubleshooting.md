@@ -59,8 +59,10 @@
   bypass refusal or benchmark a disabled ROM.
 - **Bundle verification refusal** → compare current host sysfs, ownership,
   reviewed VM config and ROM hash with the generated bundle. Regenerate,
-  rebuild, seal and verify offline as required. Do not edit hashes or
-  bypass the hook. See [32-generator.md](32-generator.md).
+  rebuild, seal with the independently reviewed build SHA-256 and verify
+  offline as required. Preserve incomplete bundle/seal markers and any
+  ACS journal, including when post-ACS verification refuses. Do not edit
+  hashes, delete markers or bypass the hook. See [32-generator.md](32-generator.md).
 - **RCCL numerical failure, missing final receipt or timeout** → stop the
   validation. Review rank/trial diagnostics, raw HIP results and the current
   mapping. Do not use reported bandwidth or start serving. The CPU control
