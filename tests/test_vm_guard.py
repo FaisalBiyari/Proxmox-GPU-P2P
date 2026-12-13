@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
 """Host-independent guard regression tests. Never access real PCI devices."""
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "vm_guard", Path(__file__).resolve().parents[1] / "hooks/vm-guard.py")
@@ -163,8 +166,8 @@ class HostTests(unittest.TestCase):
             return f"status: {state}\n"
         raise AssertionError(argv)
 
-    def guard(self, vmid="1003"):
-        return g.guard(vmid, self.data, self.pci, self.conf, self.pid, self.proc, self.runner)
+    def guard(self, vmid="1003", recheck=None):
+        return g.guard(vmid, self.data, self.pci, self.conf, self.pid, self.proc, self.runner, recheck=recheck)
 
     def assert_no_acs(self):
         self.assertFalse(any(x[0] == g.ACS for x in self.calls))
@@ -172,12 +175,12 @@ class HostTests(unittest.TestCase):
     def test_disjoint_running_sets(self):
         self.running("1002", B)
         self.guard()
-        self.assertIn([g.ACS, "--gpus", A], self.calls)
+        self.assertIn([g.ACS, "--gpus", A, "--expected-config-sha256", g.config_digest(self.data)], self.calls)
 
     def test_other_set_can_start(self):
         self.running("1003", A)
         self.guard("1002")
-        self.assertIn([g.ACS, "--gpus", B], self.calls)
+        self.assertIn([g.ACS, "--gpus", B, "--expected-config-sha256", g.config_digest(self.data)], self.calls)
 
     def test_conflict_hidden_by_double_dash_option(self):
         self.views["1002"] = ["args: --device vfio-pci,host=26:00.0\n"] * 2
@@ -296,7 +299,7 @@ class HostTests(unittest.TestCase):
     def test_no_reset_interface(self):
         (self.paths[A] / "reset_method").unlink()
         self.guard()
-        self.assertIn([g.ACS, "--gpus", A], self.calls)
+        self.assertIn([g.ACS, "--gpus", A, "--expected-config-sha256", g.config_digest(self.data)], self.calls)
 
     def test_host_driver_refused_without_unbinding(self):
         link = self.paths[A] / "driver"
@@ -335,6 +338,30 @@ class HostTests(unittest.TestCase):
             self.guard()
         self.assert_no_acs()
 
+    def test_same_configuration_digest_passed_to_both_helpers(self):
+        self.guard()
+        digest = g.config_digest(self.data)
+        bundle = next(x for x in self.calls if g.GENERATOR in x[:3])
+        acs = next(x for x in self.calls if x[0] == g.ACS)
+        self.assertEqual(bundle[-2:],["--expected-config-sha256",digest])
+        self.assertEqual(acs[-2:],["--expected-config-sha256",digest])
+
+    def test_config_drift_after_bundle_blocks_acs(self):
+        def recheck():
+            if any(g.GENERATOR in x[:3] for x in self.calls):
+                raise g.Refuse("configuration changed after bundle verification")
+        with self.assertRaisesRegex(g.Refuse,"configuration changed"):
+            self.guard(recheck=recheck)
+        self.assert_no_acs()
+
+    def test_config_drift_after_acs_blocks_success(self):
+        def recheck():
+            if any(x[0] == g.ACS for x in self.calls):
+                raise g.Refuse("configuration changed after ACS")
+        with self.assertRaisesRegex(g.Refuse,"configuration changed after ACS"):
+            self.guard(recheck=recheck)
+        self.assertTrue(any(x[0] == g.ACS for x in self.calls))
+
     def test_bundle_failure_blocks_acs(self):
         self.fail_bundle = True
         with self.assertRaises(subprocess.CalledProcessError):
@@ -353,6 +380,35 @@ class HostTests(unittest.TestCase):
         self.fail_acs = True
         with self.assertRaises(subprocess.CalledProcessError):
             self.guard()
+
+
+class ConfigSnapshotTests(unittest.TestCase):
+    def test_canonical_config_digest(self):
+        data = g.read_config(CONFIG)
+        reversed_data = dict(reversed(list(data.items())))
+        self.assertEqual(g.config_digest(data),g.config_digest(reversed_data))
+        self.assertNotEqual(g.config_digest(data),g.config_digest(dict(data,P2P_ENABLED="NO")))
+
+    def test_config_descriptor_bounds_and_stability(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"config"
+            path.write_text(CONFIG)
+            self.assertEqual(g.read_config_fd(os.open(path,os.O_RDONLY)),g.read_config(CONFIG))
+            fd=os.open(path,os.O_RDONLY)
+            st=os.fstat(fd)
+            fields=("st_dev","st_ino","st_uid","st_gid","st_mode","st_nlink","st_size","st_mtime_ns","st_ctime_ns")
+            altered=SimpleNamespace(**{k:getattr(st,k) for k in fields})
+            altered.st_ctime_ns+=1
+            with patch.object(g.os,"fstat",side_effect=[st,altered]):
+                with self.assertRaisesRegex(g.Refuse,"configuration changed"):
+                    g.read_config_fd(fd)
+            path.write_bytes(b"x"*(g.CONFIG_MAX+1))
+            with self.assertRaisesRegex(g.Refuse,"bounded regular file"):
+                g.read_config_fd(os.open(path,os.O_RDONLY))
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaises(g.Refuse):
+                g.read_config_fd(os.open(path,os.O_RDONLY|os.O_NONBLOCK))
 
 
 if __name__ == "__main__":
