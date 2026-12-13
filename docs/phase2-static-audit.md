@@ -224,11 +224,45 @@ five ACS cases and two entrypoint cases increase the mandatory Python
 coverage floor to 373 (346 ordinary, 27 root). The early run 49073000886
 passed installer fixtures but exposed three outdated companion-loading
 mocks in the ordinary suite; these were reconciled without dropping
-coverage. Check the actual final candidate run. Snapshots
+coverage. The final run 49073222617 at
+0c69088f72a99b7e653a22146223758b6371d74e passed all eight jobs,
+373 Python tests without skips, and the required aggregate gate.
+Snapshots
 and locks are not atomic PVE startup exclusion. Permanent storage errors,
 process death at a commit boundary, other writers, kernel consumers and
 physical PCI behavior remain outside these offline guarantees. Further
 lifecycle, firmware simulation, evidence and source review remain open.
+
+## Batch 5: raw HIP device identity and numerical evidence (part A)
+
+The raw executable requires an independently reviewed complete PCI set
+(--expected-bdfs) in addition to the count. Normalize full PCI identities
+without truncating nonzero high domain digits; reject duplicates,
+malformed IDs or foreign devices before peer queries or allocations.
+Recheck the ordinal-to-PCI mapping before/after each pair. Constructor
+HIP setup errors now also set sticky uncertainty for conservative cleanup.
+The kernels, timing interval, payload, oracle, and performance parameters
+are unchanged; the v2 log emits round-trip precision for timings/rates.
+
+The new unprivileged peer3-run.py validates the independently recorded
+host manifest digest and the reviewed local ELF binary SHA-256; executes
+the verified descriptor, checks boot and manifest after exit, and audits
+the complete ordered numerical log. It independently checks each trial
+seed, payload/guard size, result, duration/rate, per-mode summary, all
+counts and exact final PASS. No success receipt on detected failures;
+record private log and v2 receipt with binary/manifest/log digests and
+runtime/visibility metadata. The complete root guest identity and kernel
+checks before/after remain separate requirements. This is not physical
+routing proof, cryptographic attestation or protection from the workload
+UID/root or a malicious binary. Device snapshots are not atomic.
+
+Sixteen new Python tests raise the required floor to 389 (362 ordinary,
+27 root). The native CPU contract checks exact-set and ordinal drift
+refusals, and the Python auditor consumes the actual shared C++ fixture
+log in CI. The HIP build gate checks the new required CLI options.
+Check the final run; the floor does not establish execution success.
+Direct count-only invocations and previous log formats cannot qualify
+this revision. Follow the updated raw validation ladder and private report.
 
 ## Migration and constraints
 
