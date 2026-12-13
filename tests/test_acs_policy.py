@@ -335,6 +335,30 @@ class TransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(a.Refuse, "rollback incomplete"):
             self.execute("apply")
 
+    def test_config_drift_after_journal_blocks_write(self):
+        def recheck():
+            if self.journal.saves:
+                raise a.Refuse("configuration changed")
+        with self.assertRaisesRegex(a.Refuse,"configuration changed"):
+            a.execute(self.ios,self.owners,self.journal,"apply",
+                      check_stopped=self.stops.append,recheck=recheck)
+        self.assertEqual(self.io.writes,[])
+        self.assertIn(BRIDGE,self.journal.records)
+
+    def test_late_config_drift_refuses_more_writes_and_retains_journal(self):
+        other = FakeIO(BRIDGE2)
+        self.ios[BRIDGE2] = other
+        self.owners[BRIDGE2] = "1002"
+        def recheck():
+            if self.io.writes:
+                raise a.Refuse("configuration changed")
+        with self.assertRaisesRegex(a.Refuse,"rollback incomplete"):
+            a.execute(self.ios,self.owners,self.journal,"apply",
+                      check_stopped=self.stops.append,recheck=recheck)
+        self.assertEqual(len(self.io.writes),1)
+        self.assertEqual(other.writes,[])
+        self.assertEqual(len(self.journal.records),2)
+
     def test_owner_activity_after_journal_blocks_write(self):
         def check(_):
             if self.journal.saves:
