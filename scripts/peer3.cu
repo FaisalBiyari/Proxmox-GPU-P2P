@@ -39,13 +39,21 @@ unsigned blocks(std::size_t words) {
 }
 
 // Every allocation/stream is owned by exactly one GPU. Explicit cleanup
-// errors propagate; the destructor retries outstanding cleanup best-effort.
+// errors propagate. Once cleanup fails, never retry destructive operations.
 class HipPair {
     int a_, b_;
     std::size_t words_, total_;
     Word *src_ = nullptr, *dst_ = nullptr;
     hipStream_t sa_ = nullptr, sb_ = nullptr;
     bool enabled_ab_ = false, enabled_ba_ = false;
+    bool runtime_uncertain_ = false;
+    bool cleanup_attempted_ = false, cleanup_complete_ = false;
+
+    void check_operation(hipError_t status, const char* operation) {
+        if (status != hipSuccess) runtime_uncertain_ = true;
+        check(status, operation);
+    }
+#define HIP_PAIR_CHECK(call) check_operation((call), #call)
 
     void enable(int a, int b, bool& owned) {
         HIP_CHECK(hipSetDevice(a));
@@ -60,25 +68,38 @@ class HipPair {
     }
 
     void release(bool strict) {
-        std::string first;
+        if (cleanup_attempted_) {
+            if (strict && !cleanup_complete_)
+                throw std::runtime_error("cleanup failed previously; no retry");
+            return;
+        }
+        cleanup_attempted_ = true; // sticky even if a callback throws
+        std::string first = runtime_uncertain_ ?
+            "earlier HIP operation failed; completion uncertain" : "";
         auto attempt = [&](int device, auto op, const char* label) {
             auto rc = hipSetDevice(device);
             if (rc == hipSuccess) rc = op();
             if (rc != hipSuccess && first.empty())
                 first = std::string(label) + ": " + hipGetErrorString(rc);
+            return rc == hipSuccess;
         };
-        // Drain both streams even on a partially failed transfer.
-        if (sa_) attempt(a_, [&]{return hipStreamSynchronize(sa_);}, "source stream drain");
-        if (sb_) attempt(b_, [&]{return hipStreamSynchronize(sb_);}, "destination stream drain");
-        if (src_) attempt(a_, [&]{auto r=hipFree(src_); if(r==hipSuccess) src_=nullptr; return r;}, "source free");
-        if (dst_) attempt(b_, [&]{auto r=hipFree(dst_); if(r==hipSuccess) dst_=nullptr; return r;}, "destination free");
-        if (sa_) attempt(a_, [&]{auto r=hipStreamDestroy(sa_); if(r==hipSuccess) sa_=nullptr; return r;}, "source stream destroy");
-        if (sb_) attempt(b_, [&]{auto r=hipStreamDestroy(sb_); if(r==hipSuccess) sb_=nullptr; return r;}, "destination stream destroy");
-        if (enabled_ab_) attempt(a_, [&]{auto r=hipDeviceDisablePeerAccess(b_); if(r==hipSuccess) enabled_ab_=false; return r;}, "disable A->B");
-        if (enabled_ba_) attempt(b_, [&]{auto r=hipDeviceDisablePeerAccess(a_); if(r==hipSuccess) enabled_ba_=false; return r;}, "disable B->A");
-        if (!first.empty()) {
-            if (strict) throw std::runtime_error("cleanup failed: " + first);
-            std::fprintf(stderr, "cleanup warning: %s\n", first.c_str());
+        // Either stream may reference both allocations. An unsuccessful
+        // drain (or earlier uncertain operation) forbids every destructive
+        // callback. Stop at the first destructive failure; do not retry it
+        // in the destructor or continue with an ambiguous runtime state.
+        cleanup_complete_ = cleanup_pair(runtime_uncertain_,
+            [&]{return !sa_ || attempt(a_, [&]{return hipStreamSynchronize(sa_);}, "source stream drain");},
+            [&]{return !sb_ || attempt(b_, [&]{return hipStreamSynchronize(sb_);}, "destination stream drain");},
+            [&]{return !src_ || attempt(a_, [&]{auto r=hipFree(src_); if(r==hipSuccess) src_=nullptr; return r;}, "source free");},
+            [&]{return !dst_ || attempt(b_, [&]{auto r=hipFree(dst_); if(r==hipSuccess) dst_=nullptr; return r;}, "destination free");},
+            [&]{return !sa_ || attempt(a_, [&]{auto r=hipStreamDestroy(sa_); if(r==hipSuccess) sa_=nullptr; return r;}, "source stream destroy");},
+            [&]{return !sb_ || attempt(b_, [&]{auto r=hipStreamDestroy(sb_); if(r==hipSuccess) sb_=nullptr; return r;}, "destination stream destroy");},
+            [&]{return !enabled_ab_ || attempt(a_, [&]{auto r=hipDeviceDisablePeerAccess(b_); if(r==hipSuccess) enabled_ab_=false; return r;}, "disable A->B");},
+            [&]{return !enabled_ba_ || attempt(b_, [&]{auto r=hipDeviceDisablePeerAccess(a_); if(r==hipSuccess) enabled_ba_=false; return r;}, "disable B->A");});
+        if (!cleanup_complete_) {
+            const auto reason = "cleanup failed: " + first + "; abandoned remaining resources; no retry";
+            if (strict) throw std::runtime_error(reason);
+            std::fprintf(stderr, "%s\n", reason.c_str());
         }
     }
 
@@ -89,13 +110,23 @@ public:
             enable(a_,b_,enabled_ab_);
             enable(b_,a_,enabled_ba_);
             HIP_CHECK(hipSetDevice(a_));
-            HIP_CHECK(hipStreamCreateWithFlags(&sa_,hipStreamNonBlocking));
-            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&src_),total_*sizeof(Word)));
+            hipStream_t stream = nullptr;
+            Word* allocation = nullptr;
+            HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
+            sa_ = stream;
+            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&allocation),total_*sizeof(Word)));
+            src_ = allocation;
             HIP_CHECK(hipSetDevice(b_));
-            HIP_CHECK(hipStreamCreateWithFlags(&sb_,hipStreamNonBlocking));
-            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&dst_),total_*sizeof(Word)));
+            stream = nullptr;
+            allocation = nullptr;
+            HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
+            sb_ = stream;
+            HIP_CHECK(hipMalloc(reinterpret_cast<void**>(&allocation),total_*sizeof(Word)));
+            dst_ = allocation;
         } catch (...) {
-            release(false);
+            // Preserve the original exception even if cleanup itself throws.
+            try { release(false); }
+            catch (...) { std::fprintf(stderr,"cleanup failed during construction\n"); }
             throw;
         }
     }
@@ -110,18 +141,18 @@ public:
     void initialize(Buffer buffer, Word seed, bool poison) {
         const bool source = buffer == Buffer::source;
         const auto stream = source ? sa_ : sb_;
-        HIP_CHECK(hipSetDevice(source ? a_ : b_));
+        HIP_PAIR_CHECK(hipSetDevice(source ? a_ : b_));
         hipLaunchKernelGGL(initialize_words,dim3(blocks(total_)),dim3(threads),0,stream,
                            source ? src_ : dst_,total_,words_,seed,buffer,poison);
-        HIP_CHECK(hipGetLastError());
-        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_PAIR_CHECK(hipGetLastError());
+        HIP_PAIR_CHECK(hipStreamSynchronize(stream));
     }
 
     void read(Buffer buffer, std::size_t offset, std::size_t count, Word* out) {
         const bool source = buffer == Buffer::source;
         require(offset <= total_ && count <= total_-offset,"read outside allocation");
-        HIP_CHECK(hipSetDevice(source ? a_ : b_));
-        HIP_CHECK(hipMemcpy(out,(source ? src_ : dst_)+offset,count*sizeof(Word),
+        HIP_PAIR_CHECK(hipSetDevice(source ? a_ : b_));
+        HIP_PAIR_CHECK(hipMemcpy(out,(source ? src_ : dst_)+offset,count*sizeof(Word),
                             hipMemcpyDeviceToHost));
     }
 
@@ -130,23 +161,24 @@ public:
         const Word* src = src_+guard_words;
         const bool load = mode == Mode::load;
         const auto stream = load ? sb_ : sa_;
-        HIP_CHECK(hipSetDevice(load ? b_ : a_));
-        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_PAIR_CHECK(hipSetDevice(load ? b_ : a_));
+        HIP_PAIR_CHECK(hipStreamSynchronize(stream));
         // Wall-clock enqueue + completion, not kernel-only time. All fills
         // and full host readbacks are outside this measured interval.
         const auto start = std::chrono::steady_clock::now();
         if (mode == Mode::copy) {
-            HIP_CHECK(hipMemcpyPeerAsync(dst,b_,src,a_,words_*sizeof(Word),stream));
+            HIP_PAIR_CHECK(hipMemcpyPeerAsync(dst,b_,src,a_,words_*sizeof(Word),stream));
         } else {
             hipLaunchKernelGGL(copy_words,dim3(blocks(words_)),dim3(threads),0,stream,
                                dst,src,words_);
-            HIP_CHECK(hipGetLastError());
+            HIP_PAIR_CHECK(hipGetLastError());
         }
-        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_PAIR_CHECK(hipStreamSynchronize(stream));
         const auto end = std::chrono::steady_clock::now();
         return std::chrono::duration<double>(end-start).count();
     }
 };
+#undef HIP_PAIR_CHECK
 
 struct HipBackend {
     int count() {
