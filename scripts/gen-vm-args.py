@@ -105,8 +105,8 @@ def locked_companions(mutating):
     # the pre-start hook MUST NOT reacquire its already-held host lock.
     # All generator modes share the ACS lock with installer/recovery.
     bootstrap = load("p2p_lock_guard", guard_path())
-    acs = load("p2p_lock_acs", HERE / "gpu-p2p-acs.py")
     with (bootstrap.host_lock() if mutating else contextlib.nullcontext()):
+        acs = load("p2p_lock_acs", HERE / "gpu-p2p-acs.py")
         with acs.locked_state():
             yield companions()
 
@@ -434,6 +434,14 @@ def write_bundle(directory, files, recheck=lambda: None):
             write_new(directory / name, files[name])
         sync_dir(directory)
         recheck()
+        for name in FILES:
+            path = directory / name
+            raw = stable_bytes(os.open(path, os.O_RDONLY | os.O_NOFOLLOW |
+                                       os.O_NONBLOCK | os.O_CLOEXEC),
+                               MAX_BUNDLE_FILE, name, private=True)
+            require(raw == files[name].encode("utf-8"), f"{name}: generated file changed before publication")
+        require({p.name for p in directory.iterdir()} == set(FILES) | {marker.name},
+                "bundle inventory changed during creation")
         marker.unlink()
         sync_dir(directory)
     except BaseException:
@@ -456,6 +464,8 @@ def safe_read(directory, name, guard):
 
 
 def require_complete_bundle(directory):
+    require(stat.S_IMODE(directory.lstat().st_mode) == 0o700,
+            "bundle directory must be private (0700)")
     require(not (directory / ".bundle-pending").exists()
             and not (directory / ".bundle-pending").is_symlink(),
             "incomplete bundle creation; retain evidence and regenerate offline")
@@ -486,6 +496,8 @@ def seal_rom(directory, meta, guard, recheck):
         require(rom_digest(meta, guard) == sealed and
                 safe_read(directory, "ROM.sha256", guard) == sealed,
                 "ROM or digest changed during sealing")
+        require({p.name for p in directory.iterdir()} == set(FILES) | {receipt.name, marker.name},
+                "bundle inventory changed during sealing")
         marker.unlink()
         sync_dir(directory)
     except BaseException:
@@ -766,7 +778,6 @@ def locked_request(args, guard, compiler):
                         and all(safe_read(directory, n, guard) == v for n, v in original.items()),
                         "bundle or host map changed during sealing")
             seal_rom(directory, meta, guard, before_seal)
-            print("Recorded deployed ROM digest; this does not attest its source or qualification.")
         elif args.check_vm:
             require(safe_read(directory, "ROM.sha256", guard) == rom_digest(meta, guard),
                     "deployed ROM digest differs from sealed bundle")
@@ -782,6 +793,8 @@ def locked_request(args, guard, compiler):
         require(verify_bundle(directory, data, args.vmid, PCI, guard, compiler) == (meta, expected),
                 "bundle changed during final verification")
         recheck()
+        if args.seal_rom is not None:
+            print("Recorded deployed ROM digest; this does not attest its source or qualification.")
         print(f"Bundle verification PASS for VM {args.vmid}")
 
 
