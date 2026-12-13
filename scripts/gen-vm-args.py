@@ -477,13 +477,17 @@ def require_complete_bundle(directory):
             "missing or unexpected bundle members")
 
 
-def seal_rom(directory, meta, guard, recheck):
+def seal_rom(directory, meta, guard, recheck, expected_digest):
     # Existing receipt is never overwritten, including after an interrupted
     # attempt. Keep a separate marker through the final directory sync.
     require_complete_bundle(directory)
     receipt = directory / "ROM.sha256"
     require(not receipt.exists() and not receipt.is_symlink(), "ROM already sealed")
+    require(isinstance(expected_digest, str) and re.fullmatch(r"[0-9a-f]{64}", expected_digest),
+            "independently reviewed lowercase ROM SHA-256 required")
     sealed = rom_digest(meta, guard)
+    require(sealed == expected_digest + "  " + Path(meta["rom"]).name + "\n",
+            "deployed ROM SHA-256 differs from independently reviewed build digest")
     marker = directory / ".seal-pending"
     write_new(marker, "ROM sealing incomplete\n")
     try:
@@ -681,7 +685,7 @@ def stopped(vmid, guard, runner=None):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--vmid", required=True)
     p.add_argument("--gpus")
     p.add_argument("--db-bar", type=int)
@@ -699,6 +703,7 @@ def main(argv=None):
     modes.add_argument("--output-dir", type=Path)
     modes.add_argument("--verify-bundle", type=Path)
     modes.add_argument("--seal-rom", type=Path)
+    p.add_argument("--rom-sha256", help="independently recorded reviewed build digest; required only with --seal-rom")
     p.add_argument("--check-vm", action="store_true", help="verify configured VM and sealed ROM")
     p.add_argument("--check-effective-command", action="store_true",
                    help="also inspect qm showcmd (may activate storage volumes; maintenance only)")
@@ -707,6 +712,9 @@ def main(argv=None):
     require(VMID.fullmatch(args.vmid), "invalid VMID")
     require(not args.check_effective_command or args.check_vm and args.verify_bundle is not None,
             "--check-effective-command requires --verify-bundle and --check-vm")
+    require((args.seal_rom is not None) == (args.rom_sha256 is not None)
+            and (args.rom_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", args.rom_sha256)),
+            "--seal-rom requires --rom-sha256 with the independently reviewed build digest; seal only")
     mutating = args.output_dir is not None or args.seal_rom is not None or args.check_effective_command
     with locked_companions(mutating) as (guard, compiler):
         return locked_request(args, guard, compiler)
@@ -777,7 +785,7 @@ def locked_request(args, guard, compiler):
                 require(artifacts(meta, data, entries, compiler) == original
                         and all(safe_read(directory, n, guard) == v for n, v in original.items()),
                         "bundle or host map changed during sealing")
-            seal_rom(directory, meta, guard, before_seal)
+            seal_rom(directory, meta, guard, before_seal, args.rom_sha256)
         elif args.check_vm:
             require(safe_read(directory, "ROM.sha256", guard) == rom_digest(meta, guard),
                     "deployed ROM digest differs from sealed bundle")
