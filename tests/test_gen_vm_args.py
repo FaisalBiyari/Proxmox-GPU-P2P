@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: MIT
 """Synthetic host inventory, allocation and deployment bundle regression tests."""
 import copy
+import contextlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,6 +284,180 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(g.Refuse):
                 g.verify_bundle(target,DATA,"1003",self.pci,guard,compiler)
 
+    @contextlib.contextmanager
+    def fixture_files(self):
+        # Stub production root ancestry/ownership only; keep actual
+        # descriptor reads, writes, fsync, hashes and marker semantics.
+        with patch.object(g, "checked_directory"), \
+             patch.object(guard, "secure_open", side_effect=lambda p, flags: os.open(
+                 p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)):
+            yield
+
+    def bundle(self):
+        target = self.root / "bundle"
+        g.write_bundle(target, self.files())
+        return target
+
+    def verify(self, target):
+        return g.verify_bundle(target, DATA, "1003", self.pci, guard, compiler)
+
+    def rom_meta(self):
+        rom = self.root / "rom-1003.bin"
+        rom.write_bytes(b"\0" * g.ROM_BYTES)
+        return {**self.meta, "rom": str(rom)}
+
+    def test_bundle_incomplete_or_extra_members_refused(self):
+        with self.fixture_files():
+            target = self.bundle()
+            for name in (".bundle-pending", ".seal-pending", "unexpected"):
+                p = target / name
+                p.touch()
+                with self.subTest(name=name), self.assertRaises(g.Refuse):
+                    self.verify(target)
+                p.unlink()
+            (target / ".bundle-pending").symlink_to(self.root / "absent")
+            with self.assertRaises(g.Refuse):
+                self.verify(target)
+
+    def test_bundle_modes_and_bounded_reads(self):
+        with self.fixture_files():
+            target = self.bundle()
+            target.chmod(0o755)
+            with self.assertRaisesRegex(g.Refuse, "private"):
+                self.verify(target)
+            target.chmod(0o700)
+            path = target / "host-map.json"
+            path.chmod(0o644)
+            with self.assertRaisesRegex(g.Refuse, "private"):
+                self.verify(target)
+            path.chmod(0o600)
+            path.write_bytes(b"x" * (g.MAX_BUNDLE_FILE+1))
+            with self.assertRaisesRegex(g.Refuse, "size"):
+                self.verify(target)
+
+    def test_bundle_symlink_hardlink_fifo_refused(self):
+        with self.fixture_files():
+            target = self.bundle()
+            path = target / "profile.json"
+            other = self.root / "other"
+            path.rename(other)
+            for make in (lambda: path.symlink_to(other), lambda: os.link(other,path),
+                         lambda: os.mkfifo(path)):
+                make()
+                with self.assertRaises((g.Refuse,OSError)):
+                    self.verify(target)
+                path.unlink()
+
+    def test_stable_read_refuses_same_size_metadata_drift(self):
+        path = self.root / "data"
+        path.write_text("abc")
+        fd = os.open(path,os.O_RDONLY)
+        original = os.fstat(fd)
+        altered = SimpleNamespace(**{k:getattr(original,k) for k in (
+            "st_dev","st_ino","st_uid","st_gid","st_mode","st_nlink","st_size","st_mtime_ns","st_ctime_ns")})
+        altered.st_mtime_ns += 1
+        with patch.object(g.os,"fstat",side_effect=[original,altered]):
+            with self.assertRaisesRegex(g.Refuse,"changed while reading"):
+                g.stable_bytes(fd,100,"fixture")
+
+    def test_generation_failure_leaves_pending_and_no_verification(self):
+        with self.fixture_files():
+            target = self.root/"bundle"
+            real_write = g.write_new
+            def fail(path,text):
+                if path.name == "guest-expected.json":
+                    raise OSError("injected write failure")
+                real_write(path,text)
+            with patch.object(g,"write_new",side_effect=fail):
+                with self.assertRaisesRegex(OSError,"injected"):
+                    g.write_bundle(target,self.files())
+            self.assertTrue((target/".bundle-pending").exists())
+            with self.assertRaisesRegex(g.Refuse,"incomplete"):
+                self.verify(target)
+
+    def test_generation_final_sync_failure_restores_marker(self):
+        with self.fixture_files():
+            target = self.root/"bundle"
+            real_sync = g.sync_dir
+            failed = False
+            def fail_once(path):
+                nonlocal failed
+                if path == target and not (target/".bundle-pending").exists() and not failed:
+                    failed = True
+                    raise OSError("final directory fsync failed")
+                real_sync(path)
+            with patch.object(g,"sync_dir",side_effect=fail_once):
+                with self.assertRaisesRegex(OSError,"fsync"):
+                    g.write_bundle(target,self.files())
+            self.assertTrue(failed)
+            self.assertTrue((target/".bundle-pending").exists())
+            with self.assertRaises(g.Refuse):
+                self.verify(target)
+
+    def test_generation_late_drift_blocks_publication(self):
+        with self.fixture_files():
+            target = self.root/"bundle"
+            def drift():
+                (target/"profile.json").write_text("unreviewed")
+            with self.assertRaisesRegex(g.Refuse,"changed before publication"):
+                g.write_bundle(target,self.files(),recheck=drift)
+            self.assertTrue((target/".bundle-pending").exists())
+
+    def test_verify_bundle_refuses_drift_between_inventory_snapshots(self):
+        with self.fixture_files():
+            target=self.bundle()
+            observed=self.read()
+            changed=copy.deepcopy(observed)
+            changed[0]["bar0"] += S
+            with patch.object(g,"inventory",side_effect=[observed,changed]):
+                with self.assertRaisesRegex(g.Refuse,"PCI map changed"):
+                    self.verify(target)
+
+    def test_seal_success_and_exclusive_no_overwrite(self):
+        with self.fixture_files():
+            target=self.bundle()
+            meta=self.rom_meta()
+            g.seal_rom(target,meta,guard,lambda:None)
+            receipt=target/"ROM.sha256"
+            self.assertEqual(receipt.read_text(),g.rom_digest(meta,guard))
+            self.assertEqual(stat.S_IMODE(receipt.stat().st_mode),0o600)
+            self.assertFalse((target/".seal-pending").exists())
+            with self.assertRaisesRegex(g.Refuse,"already sealed"):
+                g.seal_rom(target,meta,guard,lambda:None)
+
+    def test_seal_rom_drift_leaves_pending(self):
+        with self.fixture_files():
+            target=self.bundle()
+            meta=self.rom_meta()
+            def drift():
+                if (target/"ROM.sha256").exists():
+                    Path(meta["rom"]).write_bytes(b"\1"*g.ROM_BYTES)
+            with self.assertRaisesRegex(g.Refuse,"changed during sealing"):
+                g.seal_rom(target,meta,guard,drift)
+            self.assertTrue((target/".seal-pending").exists())
+            with self.assertRaisesRegex(g.Refuse,"incomplete ROM seal"):
+                self.verify(target)
+
+    def test_seal_final_sync_failure_restores_marker(self):
+        with self.fixture_files():
+            target=self.bundle()
+            meta=self.rom_meta()
+            real_sync=g.sync_dir
+            failed=False
+            def fail_once(path):
+                nonlocal failed
+                if path == target and (target/"ROM.sha256").exists() and not (target/".seal-pending").exists() and not failed:
+                    failed=True
+                    raise OSError("final seal fsync failed")
+                real_sync(path)
+            with patch.object(g,"sync_dir",side_effect=fail_once):
+                with self.assertRaisesRegex(OSError,"seal fsync"):
+                    g.seal_rom(target,meta,guard,lambda:None)
+            self.assertTrue(failed)
+            self.assertTrue((target/".seal-pending").exists())
+            with self.assertRaises(g.Refuse):
+                self.verify(target)
+
     def test_stale_host_bar_map(self):
         target=self.root/"bundle"
         files=self.files()
@@ -366,6 +543,10 @@ class InventoryTests(unittest.TestCase):
             (self.root/"1003.pid").touch()
             with self.assertRaises(g.Refuse):
                 g.stopped("1003",guard,runner=lambda args:"status: stopped")
+            (self.root/"1003.pid").unlink()
+            (self.root/"1003.pid").symlink_to(self.root/"missing")
+            with self.assertRaises(g.Refuse):
+                g.stopped("1003",guard,runner=lambda args:"status: stopped")
 
     def test_rom_digest_changes(self):
         rom=self.root/"rom-1003.bin"
@@ -379,6 +560,74 @@ class InventoryTests(unittest.TestCase):
             rom.write_bytes(b"bad")
             with self.assertRaises(g.Refuse):
                 g.rom_digest(meta,guard)
+
+
+class CompanionTests(unittest.TestCase):
+    def test_installed_companion_never_falls_back(self):
+        with patch.object(g,"HERE",Path("/usr/local/sbin")):
+            self.assertEqual(g.guard_path(),Path("/usr/local/sbin/gpu-p2p-vm-guard.py"))
+        with patch.object(g,"HERE",ROOT/"scripts"):
+            self.assertEqual(g.guard_path(),ROOT/"hooks/vm-guard.py")
+
+    def test_loader_refuses_fifo_symlink_writable_and_hardlink(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,"checked_directory"):
+            path=Path(tmp)/"module.py"
+            target=Path(tmp)/"target.py"
+            target.write_text("raise RuntimeError('must not execute')\n")
+            for make in (lambda:os.mkfifo(path), lambda:path.symlink_to(target),
+                         lambda:os.link(target,path)):
+                make()
+                with self.assertRaises((g.Refuse,OSError)):
+                    g.load("fixture",path)
+                path.unlink()
+            path.write_text("raise RuntimeError('must not execute')\n")
+            path.chmod(0o666)
+            with self.assertRaises(g.Refuse):
+                g.load("fixture",path)
+
+    def test_load_executes_checked_bytes_not_cached_bytecode(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(g,"checked_directory"):
+            path=Path(tmp)/"module.py"
+            path.write_text("VALUE = 23\n")
+            real_fstat=os.fstat
+            def rooted(fd):
+                st=real_fstat(fd)
+                fields=("st_dev","st_ino","st_gid","st_mode","st_nlink","st_size","st_mtime_ns","st_ctime_ns")
+                return SimpleNamespace(st_uid=0,**{k:getattr(st,k) for k in fields})
+            # Simulate root-owned fixture in unprivileged CI. The bytes are
+            # read from a real descriptor and compiled directly.
+            with patch.object(g.os,"fstat",side_effect=rooted):
+                self.assertEqual(g.load("fixture",path).VALUE,23)
+
+    def test_lock_order_and_hook_verification_does_not_reacquire(self):
+        for mutating in (True,False):
+            events=[]
+            @contextlib.contextmanager
+            def lock(label):
+                events.append("enter "+label)
+                try:
+                    yield
+                finally:
+                    events.append("exit "+label)
+            bootstrap=SimpleNamespace(host_lock=lambda:lock("host"))
+            acs=SimpleNamespace(locked_state=lambda:lock("acs"))
+            def load_current(name,path):
+                events.append(name)
+                return acs if name=="p2p_lock_acs" else bootstrap
+            def companions():
+                self.assertEqual(events[-1],"enter acs")
+                events.append("current companions")
+                return guard,compiler
+            with patch.object(g,"load",side_effect=load_current), \
+                 patch.object(g,"companions",side_effect=companions):
+                with g.locked_companions(mutating) as pair:
+                    self.assertEqual(pair,(guard,compiler))
+                    events.append("body")
+            expected=["p2p_lock_guard"]
+            if mutating: expected+=["enter host"]
+            expected+=["p2p_lock_acs","enter acs","current companions","body","exit acs"]
+            if mutating: expected+=["exit host"]
+            self.assertEqual(events,expected)
 
 
 if __name__ == "__main__":
