@@ -80,7 +80,7 @@ evidence for each later boot.
 Repeat the following row for every GPU function; attach full bridge window
 comparison. All addresses and sizes must agree with the reviewed manifest.
 
-| Set | Host BDF | Guest BDF | Expected/actual BAR0 base and size | Expected/actual doorbell base and size | HIP ordinal/BDF | RCCL rank/decoded BDF | Status |
+| Set | Host BDF | Guest BDF | Expected/actual BAR0 base and size | Expected/actual doorbell base and size | HIP ordinal/BDF | RCCL rank/pre-collective HIP BDF/decoded log BDF | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | | | | | | | | |
 
@@ -103,7 +103,8 @@ bandwidth summaries and every rank's collective receipts/logs in attachments.
 | | Raw full, second seed | same as full | | | | |
 | | RCCL smoke: 4 ranks, 1 MiB, iters 2, warmup 1 | 3 trials, 2 timed, 262144 words/rank/trial | | | | |
 | | RCCL full: 4 ranks, 256 MiB, iters 30, warmup 5 | 35 trials, 30 timed, 67108864 words/rank/trial | | | | |
-| | Transport evidence audit (each RCCL run) | Complete direct-channel evidence, unique matching BDFs | | | | |
+| | RCCL v3 numerical identity (each run) | Reviewed digest, all-rank ordered PCI map and loaded HIP runtime agreement | | | | |
+| | Transport evidence audit (each RCCL run) | Complete direct-channel evidence, each rank matches its pre-collective HIP BDF | | | | |
 
 | Set/mode | Test and workload | Min / median / max | Units | Matched baseline and comparison | Evidence |
 | --- | --- | --- | --- | --- | --- |

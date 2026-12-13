@@ -34,9 +34,10 @@ revision; see [../COMPATIBILITY.md](../COMPATIBILITY.md).
 
 5. **RCCL collective numerical validation and transport evidence** (guest)
    Follow [44-rccl-validation.md](44-rccl-validation.md). Launch with the exact
-   expected rank count via single-node torchrun and a fresh private log
-   directory. Require `RCCL NUMERICAL PASS`, every word on every rank in
-   every trial verified, and launcher exit 0. Then run the separate
+   expected rank count via single-node torchrun, reviewed host manifest
+   and independent digest, and a fresh private log directory. Require `RCCL NUMERICAL PASS`, every word on every rank in
+   every trial verified, a v3 manifest-bound numerical receipt and
+   launcher exit 0. Then run the separate
    manifest-bound `rccl-transport.py` audit in the same guest boot and
    original run directory (see [44-rccl-validation.md](44-rccl-validation.md))
    and require `RCCL TRANSPORT EVIDENCE PASS`. Compare reported PCI

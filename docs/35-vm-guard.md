@@ -75,7 +75,11 @@ ownership removes the race among cooperating VM starts without preventing
 separate sets from running concurrently. Current and pending configuration
 claims are checked for all local VMs, and live QEMU command lines are inspected
 for devices retained after configuration edits. Failure to read the inventory,
-status or a running process is a refusal. The complete registered set must
+status or a running process is a refusal. Host helper subprocesses use
+fixed permitted executables, a minimal PATH/locale environment, closed
+stdin and explicit exit/diagnostic/output checks. Unexpected stderr is
+a refusal even if the command exits zero; investigate the actual PVE
+diagnostic. This does not bound a kernel-blocked subprocess. The complete registered set must
 be claimed. Before ACS, the hook verifies the root-owned deployment bundle
 at /etc/proxmox-gpu-p2p/<VMID>, current host resources, both VM config views
 and the sealed ROM digest. The hook computes a canonical digest of the

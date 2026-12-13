@@ -11,8 +11,15 @@ reviewed manual migration; the installer refuses unsafe paths/overrides.
 ## 1. Prepare a maintenance window
 
 Use an independently reviewed checkout of the intended revision. Run
-the installer as root from a trusted source tree. Keep a copy of that
-checkout and record its commit. Do not run unreviewed downloaded scripts.
+the installer as root from a reviewed root-controlled checkout, for
+example under /root. Every source directory and ancestor must be a real
+root-owned directory, not group/world writable; every installed source
+member must be a root:root regular file, single-linked, non-writable by
+group/others and bounded in size. Do not invoke a root interpreter from
+an unreviewed or user-writable checkout. Keep a copy of the reviewed
+source and record its commit/digests independently before invocation.
+The initial installer process is already trusted code; its checks cannot
+authenticate a malicious installer or protect against another root user.
 
 Record all existing VM configurations (current and pending), hookscript
 references, onboot/startup settings, HA resources, service enablement,
@@ -48,8 +55,16 @@ The installer verifies PVE configuration filesystem availability, disabled
 and inactive (or failed) project units without pending jobs or overrides,
 stopped VMs, no local QEMU/VFIO consumers detected by the existing recovery
 preflight, and no unresolved PCI/ACS recovery state. It takes the guard
-then ACS lock. It validates Python/shell syntax and the inert template and
-existing configuration. It installs the eight host command files, hook
+then ACS lock before privileged companion execution. It captures all
+installable sources once, checks Python syntax and the exact captured
+shell bytes via stdin with a clean environment, and compiles companions
+from those same validated bytes (no cached bytecode or second path load).
+The inert template and actual staged configuration are validated; the
+source snapshot is checked again before pending and around transaction
+boundaries. Fixed systemctl/findmnt/qm executables, closed stdin, clean
+environment and diagnostic-output checks reduce subprocess ambiguity.
+Unexpected diagnostics are a refusal; investigate rather than suppress.
+It installs the eight host command files, hook
 wrapper, two units, and the inert configuration only if missing. Existing
 configuration is preserved byte-for-byte with its permissions. It does not
 install a ROM or generate a bundle.
@@ -71,8 +86,11 @@ snapshot hashes/modes, metadata and transaction head. Each write is
 preceded by a fresh destination and source snapshot check. Recheck the
 maintenance conditions, exact pending marker and expected head before
 each file operation, around daemon-reload and before clearing pending.
-Incomplete/duplicate systemd properties and changed file metadata are
-refused. Rollback and recover also recheck that project hooks/raw args
+Incomplete/duplicate systemd properties, changed file metadata and
+source drift are refused. If the reviewed checkout changes during an
+interrupted transaction, restore the same reviewed revision for recovery;
+do not modify snapshots or bypass pending. Captured-output checks do not
+bound a kernel-blocked subprocess or provide an atomic filesystem snapshot. Rollback and recover also recheck that project hooks/raw args
 remain detached. Install, rollback and recover invalidate any previous
 BAR readiness receipt after establishing the pending interlock; fresh
 recovery qualification is required before using enabled BAR recovery.

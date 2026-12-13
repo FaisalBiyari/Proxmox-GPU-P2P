@@ -33,17 +33,27 @@ contains the manifest filename and digest for reference; it is not shell
 code. A digest detects mismatched content but does not sign the manifest
 or attest to a malicious guest. Use a trusted administrator.
 
-From the updated repository in the guest:
+From a reviewed root-controlled copy of the updated repository in the
+guest (real root-owned directories and source files, no writable or
+symlinked ancestors), create a new private root-owned evidence directory
+(mode 0700) and run:
 
 ```sh
 sudo bash scripts/verify-identity.sh \
   --manifest /path/to/guest-expected.json \
   --sha256 <host-recorded-lowercase-SHA256> \
-  --report /path/to/new-guest-identity.json
+  --report /root/private-evidence/new-guest-identity.json
 ```
 
 The Python entrypoint needs its adjacent compile-rom-profile.py companion.
-The optional report is created exclusively, never overwritten.
+It compiles the exact bounded, validated source descriptor, not cached
+bytecode. For unprivileged benchmark manifest parsing, the reviewed
+source tree may be owned by that user or root, without writable
+ancestors (a root-owned sticky ancestor such as /tmp is allowed for an
+unprivileged user). Root verification requires root-controlled ancestry.
+The optional report is created exclusively (0600), with file and
+directory synchronization; a failed publication is not a PASS.
+The manifest digest and boot are rechecked before publication.
 Retain the report and digest with the matching host bundle, fresh
 per-VM firmware log, and subsequent numerical qualification evidence.
 
@@ -73,7 +83,8 @@ per-VM firmware log, and subsequent numerical qualification evidence.
   and render minor per GPU, canonical unsigned node IDs (no aliases),
   correct IDs, and matching DRM render-device sysfs links. Partitioned/multiple KFD nodes on one physical PCI function
   are outside this contract. KFD enumeration is not a HIP peer-access test.
-- dmesg must succeed, without stderr, with a readable snapshot containing
+- The fixed /usr/bin/dmesg command uses a restricted PATH/locale and
+  closed stdin. It must succeed, without stderr, with a readable snapshot containing
   the Linux version boot-start marker and no recognized message-loss
   markers or GPU/doorbell/PSP/ring/IOMMU/PCIe error signatures. A missing
   boot marker or inaccessible log is NOT QUALIFIED. Increase kernel log
@@ -96,9 +107,11 @@ of all faults. Review full kernel logs as well.
 Re-run after every boot and before qualification or after any PCI/driver
 change. Compare HIP peer3 PCI BDFs and RCCL communicator PCI IDs with
 this manifest/report; neither benchmark's ordinal order alone is
-sufficient. The updated RCCL transport audit additionally requires the
-reviewed manifest digest, the original log directory and same guest boot,
-and checks the exact observed PCI set. Re-run the guest verification
+sufficient. RCCL now requires the reviewed manifest and independent
+digest before GPU selection and collective creation; the v3 receipt binds
+each rank to the pre-collective HIP PCI mapping. The transport audit
+requires the same manifest digest, original directory and guest boot,
+and checks each communicator's rank PCI identity against that mapping. Re-run the guest verification
 after workloads for the final hardware report. A successful identity
 check does not replace raw peer tests,
 collective numerical tests, transport evidence or hardware qualification.

@@ -211,13 +211,17 @@ For each set require the following in distinct fresh log directories:
 | Small smoke | 1 MiB, iters 2, warmup 1 | 4 ranks, 3 verified trials, 2 timed, 262144 words/rank/trial, wrong=0 |
 | Full | 256 MiB, iters 30, warmup 5 | 4 ranks, 35 verified trials, 30 timed, 67108864 words/rank/trial, wrong=0 |
 
-Require torchrun exit 0, valid version-2 numerical.json, and successful
-separate manifest-bound rccl-transport.py audit for each run. Audit in the
+Require manifest validation and full HIP ordinal/PCI agreement before
+collective group creation, torchrun exit 0, valid version-3 numerical.json,
+and successful separate manifest-bound rccl-transport.py audit for each
+run. Audit in the
 same guest boot and original private directory using the reviewed host
 manifest digest as described in [44-rccl-validation.md](44-rccl-validation.md). Preserve all rank logs, console,
 receipts and transport EVIDENCE output. Decode packed hexadecimal RCCL
 PCI identifiers using the actual installed version's format and compare
-with the same four guest BDFs; do not assume rank order. Record
+with the same four guest BDFs and each rank's pre-collective HIP BDF; do
+not assume firmware order. Preserve the observed loaded runtime identity
+and verify the actual ROCm packaging. Record
 normalized algobw/busbw in GiB/s and their min/median/max. Unknown log
 formats, ambiguous channel records or SHM/NET fallback are not a PASS.
 
