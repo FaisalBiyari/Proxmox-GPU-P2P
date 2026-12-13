@@ -703,6 +703,7 @@ def main(argv=None):
     modes.add_argument("--output-dir", type=Path)
     modes.add_argument("--verify-bundle", type=Path)
     modes.add_argument("--seal-rom", type=Path)
+    p.add_argument("--expected-config-sha256", help="require the canonical configuration snapshot observed by the caller")
     p.add_argument("--rom-sha256", help="independently recorded reviewed build digest; required only with --seal-rom")
     p.add_argument("--check-vm", action="store_true", help="verify configured VM and sealed ROM")
     p.add_argument("--check-effective-command", action="store_true",
@@ -715,6 +716,8 @@ def main(argv=None):
     require((args.seal_rom is not None) == (args.rom_sha256 is not None)
             and (args.rom_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", args.rom_sha256)),
             "--seal-rom requires --rom-sha256 with the independently reviewed build digest; seal only")
+    require(args.expected_config_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", args.expected_config_sha256),
+            "invalid expected configuration SHA-256")
     mutating = args.output_dir is not None or args.seal_rom is not None or args.check_effective_command
     with locked_companions(mutating) as (guard, compiler):
         return locked_request(args, guard, compiler)
@@ -723,10 +726,11 @@ def main(argv=None):
 def locked_request(args, guard, compiler):
     def config_snapshot():
         guard.require_no_rescan_failure()
-        raw = stable_bytes(guard.secure_open(CONF, os.O_RDONLY), MAX_BUNDLE_FILE, CONF)
-        return guard.read_config(raw.decode("utf-8"))
+        return guard.config_snapshot(CONF)
 
     data = config_snapshot()
+    require(args.expected_config_sha256 is None or guard.config_digest(data) == args.expected_config_sha256,
+            "configuration differs from caller snapshot")
     boot = guard.boot_id()
 
     def recheck():
