@@ -60,8 +60,16 @@ No sampling, checksum-only acceptance, remote verifier or atomic stamp.
 A 512 MiB payload contains 134,217,728 32-bit words per buffer plus 2,048
 guard words. A mismatch reports pair, mode, trial, before/after phase,
 buffer, mismatch count and first bad word/region/values, and fails closed.
-Every HIP operation and normal cleanup is checked; exception cleanup is
-best-effort. No GPU reset or driver rebinding is attempted.
+Every HIP operation and normal cleanup is checked. Either stream may
+access both allocations, so both drains must succeed before freeing any
+allocation, destroying streams, or disabling owned peer mappings. An
+earlier failed operational HIP call also makes completion uncertain, even
+if later drains return success. Stop at the first cleanup failure, abandon
+remaining resources, and exit nonzero; the destructor does not retry a
+failed destructive sequence. Partial construction tracks only successfully
+created resources and preserves the original exception. Process exit is
+not proof that the runtime or device recovered. No GPU reset or driver
+rebinding is attempted.
 
 ## Performance
 
@@ -99,7 +107,9 @@ it does not establish collective correctness or hardware isolation.
 ## CI
 
 CPU tests compile the shared oracle and orchestration under undefined-
-behavior sanitization with injected transfer faults. A separate job
+behavior sanitization with injected transfer faults and the actual shared
+cleanup gate (both drain failures, each of six release failures, prior
+runtime uncertainty, and normal operation order). A separate job
 compiles/links the actual HIP kernels for gfx1030 using the Ubuntu
 distribution toolchain and checks CLI behavior without GPUs. CI does not
 exercise physical peer transfers or measure bandwidth. Actual GPU/ROCm
