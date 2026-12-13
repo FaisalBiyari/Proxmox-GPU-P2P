@@ -134,7 +134,9 @@ For each selected set (first A, then B with A stopped):
   [20-build-rom.md](20-build-rom.md). Keep complete corresponding source,
   normalized .config, actual header, compiler/toolchain versions,
   source revisions and binary digest in private evidence. Verify the
-  header and seal the exact deployed ROM; the seal is not source proof.
+  header and seal the exact deployed ROM with the independently recorded
+  build SHA-256. Require the complete private bundle, no pending markers,
+  and exact reviewed file inventory. The seal is not source proof.
 - Configure the stopped VM using supported PVE interfaces. Back up
   existing firmware, memory, custom args and hook references. Use
   generated args exactly, explicit Q35/SeaBIOS, and the reviewed
@@ -143,7 +145,9 @@ For each selected set (first A, then B with A stopped):
   and actual chassis allocations; qm showcmd may activate storage.
 - Retain any old debugcon log under a unique private name with the VM
   stopped. Start just this VM via supported qm start after approval.
-  Retain exit status and guard output. Require fresh firmware
+  Retain exit status and guard output, including the matching configuration
+  snapshot and successful bundle verification before and after ACS.
+  Require fresh firmware
   `PCI: P2P PASS: fixed allocation and readback complete`, no refusal/
   disabled marker, and compare all mapped BAR0/doorbell addresses and
   sizes, every downstream window, upstream range and aperture to the
