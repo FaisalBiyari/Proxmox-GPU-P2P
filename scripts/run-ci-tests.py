@@ -30,7 +30,7 @@ MINIMUM = {
     "test_rom_profile": 7,
     "test_safe_config": 32,
     "test_vllm_serve": 27,
-    "test_vm_guard": 42,
+    "test_vm_guard": 43,
 }
 ROOT_PREFIX = "test_install_host.Transactions."
 ROOT_MINIMUM = 27

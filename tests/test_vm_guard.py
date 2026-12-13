@@ -362,6 +362,22 @@ class HostTests(unittest.TestCase):
             self.guard(recheck=recheck)
         self.assertTrue(any(x[0] == g.ACS for x in self.calls))
 
+    def test_post_acs_bundle_drift_blocks_startup(self):
+        original=self.runner
+        def drift(argv):
+            if g.GENERATOR in argv[:3] and any(x[0]==g.ACS for x in self.calls):
+                self.calls.append(argv)
+                raise subprocess.CalledProcessError(1,argv)
+            return original(argv)
+        self.runner=drift
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.guard()
+        calls=[x for x in self.calls if g.GENERATOR in x[:3] or x[0]==g.ACS]
+        self.assertEqual(len(calls),3)
+        self.assertIn(g.GENERATOR,calls[0])
+        self.assertEqual(calls[1][0],g.ACS)
+        self.assertEqual(calls[0],calls[2])
+
     def test_bundle_failure_blocks_acs(self):
         self.fail_bundle = True
         with self.assertRaises(subprocess.CalledProcessError):

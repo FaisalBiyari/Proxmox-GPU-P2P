@@ -620,12 +620,14 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
     # Verify the sealed per-VM deployment bundle against the live host map
     # and both PVE config views before touching ACS. Do not invoke showcmd
     # from a hook (PVE may activate storage and acquire other resources).
-    recheck()
-    verified = runner(["/usr/bin/python3", "-I", GENERATOR, "--vmid", vmid,
-                       "--verify-bundle", str(BUNDLES / vmid), "--check-vm",
-                       "--expected-config-sha256", expected_digest])
-    if verified:
-        print(verified.rstrip())
+    def verify_deployment():
+        recheck()
+        verified = runner(["/usr/bin/python3", "-I", GENERATOR, "--vmid", vmid,
+                           "--verify-bundle", str(BUNDLES / vmid), "--check-vm",
+                           "--expected-config-sha256", expected_digest])
+        if verified:
+            print(verified.rstrip())
+    verify_deployment()
     # Do not call the fleet-wide --from-conf helper on each VM start.
     recheck()
     require_rescan_ready(data, pci)
@@ -633,6 +635,11 @@ def guard(vmid, data, pci=PCI, config_dir=VM_CONFIGS, pid_dir=PID_DIR, proc=PROC
                      "--expected-config-sha256", expected_digest])
     if output:
         print(output.rstrip())
+    recheck()
+    require_rescan_ready(data, pci)
+    # ACS must not leave a changed deployment eligible for startup.
+    # This is another snapshot, not a lifetime lock or automatic restore.
+    verify_deployment()
     recheck()
     require_rescan_ready(data, pci)
     print(f"gpu-p2p-guard: VM {vmid} PASSED: {', '.join(sorted(claimed))}")
