@@ -631,6 +631,32 @@ class IdleTests(unittest.TestCase):
         with self.assertRaisesRegex(r.Refuse, "pmxcfs"):
             r.recovery_idle(self.guard)
 
+    def test_remove_open_failure_does_not_trigger_any_write(self):
+        topo = SimpleNamespace(paths={PORT: self.config}, pci=self.config)
+        fake_acs = SimpleNamespace(safe_fd=lambda *args: (_ for _ in ()).throw(OSError("open failed")))
+        with patch.object(r, "trigger") as trigger:
+            with self.assertRaisesRegex(OSError, "open failed"):
+                r.remove_rescan(fake_acs, topo, PORT, self.config / "rescan")
+            trigger.assert_not_called()
+
+    def test_interrupted_remove_tries_scoped_rescan_once(self):
+        topo = SimpleNamespace(paths={PORT: self.config}, pci=self.config)
+        fake_acs = SimpleNamespace(safe_fd=lambda *args: os.open("/dev/null", os.O_WRONLY))
+        for failure in (OSError("short removal write"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure)), patch.object(r, "trigger", side_effect=[failure, None]) as trigger:
+                with self.assertRaises(type(failure)):
+                    r.remove_rescan(fake_acs, topo, PORT, self.config / "rescan")
+                self.assertEqual(trigger.call_count, 2)
+                self.assertNotEqual(trigger.call_args_list[0], trigger.call_args_list[1])
+
+    def test_double_failure_preserves_both_diagnostics_and_does_not_retry(self):
+        topo = SimpleNamespace(paths={PORT: self.config}, pci=self.config)
+        fake_acs = SimpleNamespace(safe_fd=lambda *args: os.open("/dev/null", os.O_WRONLY))
+        with patch.object(r, "trigger", side_effect=[OSError("remove failed"), OSError("rescan failed")]) as trigger:
+            with self.assertRaisesRegex(r.Refuse, "remove failed.*rescan failed"):
+                r.remove_rescan(fake_acs, topo, PORT, self.config / "rescan")
+            self.assertEqual(trigger.call_count, 2)
+
     def test_companion_fifo_refused_without_blocking(self):
         path = self.config / "module.py"
         os.mkfifo(path)
