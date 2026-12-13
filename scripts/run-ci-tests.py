@@ -23,7 +23,7 @@ MINIMUM = {
     "test_licensing": 6,
     "test_public_evidence": 9,
     "test_peer3_evidence": 16,
-    "test_rccl_validation": 34,
+    "test_rccl_validation": 38,
     "test_rom_evidence": 11,
     "test_rom_arithmetic": 5,
     "test_rom_regions": 8,

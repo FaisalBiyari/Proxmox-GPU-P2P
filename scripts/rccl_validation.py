@@ -17,8 +17,8 @@ MIB = 1 << 20
 GIB = 1 << 30
 CHUNK = 1 << 20  # elements; bounded temporary CPU oracle/readback chunks
 STEP = 8192
-BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\\.[0-7]")
-HIP_LIBRARY = re.compile(r"libamdhip64\\.so(?:\\.[0-9]+)*")
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+HIP_LIBRARY = re.compile(r"libamdhip64\.so(?:\.[0-9]+)*")
 MAPS_MAX = 8 * MIB
 VISIBILITY = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES",
               "GPU_DEVICE_ORDINAL", "HSA_OVERRIDE_GFX_VERSION")
@@ -215,17 +215,36 @@ def private_dir(path):
     require(path.is_absolute() and path.resolve(strict=True) == path and "%" not in str(path),
             "log directory must be canonical absolute, without symlinks or %")
     s = path.lstat()
-    require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and not s.st_mode & 0o077,
-            "log directory must be private and owned by this user (mktemp -d)")
+    uid = os.getuid()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == uid and stat.S_IMODE(s.st_mode) == 0o700,
+            "log directory must be private and owned by this user (0700, mktemp -d)")
+    for parent in path.parents:
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, uid)
+                and (not st.st_mode & 0o022 or st.st_uid == 0 and st.st_mode & stat.S_ISVTX),
+                "unsafe log directory ancestry")
     return path
 
 
 def exclusive_text(path, text):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
+    raw = text.encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            require(f.write(raw) == len(raw), "short evidence write")
+            f.flush()
+            os.fsync(f.fileno())
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        # A failed publication is not a success receipt. Preserve the log
+        # directory; this exact file is ours, never overwrite a prior file.
+        path.unlink(missing_ok=True)
+        raise
 
 
 def config(args):

@@ -66,7 +66,12 @@ def read_manifest(path, expected_digest, comp):
         require(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MANIFEST_MAX,
                 "manifest must be a bounded regular file")
         data = f.read(MANIFEST_MAX + 1)
-        require(len(data) == st.st_size, "manifest changed while reading")
+        end = os.fstat(f.fileno())
+        def snapshot(s):
+            return (s.st_dev, s.st_ino, s.st_uid, s.st_gid, s.st_mode,
+                    s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        require(len(data) == st.st_size and snapshot(st) == snapshot(end),
+                "manifest changed while reading")
     require(0 < len(data) <= MANIFEST_MAX, "empty/oversized manifest")
     require(hashlib.sha256(data).hexdigest() == expected_digest,
             "manifest SHA-256 differs from reviewed host digest")

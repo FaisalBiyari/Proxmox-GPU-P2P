@@ -39,7 +39,7 @@ def read_file(path, maximum=MAX_LOG):
     with os.fdopen(fd, "rb") as f:
         s = os.fstat(f.fileno())
         require(stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
-                and not s.st_mode & 0o022 and s.st_nlink == 1 and 0 < s.st_size <= maximum,
+                and stat.S_IMODE(s.st_mode) == 0o600 and s.st_nlink == 1 and 0 < s.st_size <= maximum,
                 f"unsafe, empty or oversized file: {path}")
         data = f.read(maximum + 1)
         end = os.fstat(f.fileno())

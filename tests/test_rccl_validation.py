@@ -12,6 +12,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -216,6 +218,76 @@ for n, rank in ((3,1),(2,0)):
             subprocess.run([sys.executable,"-I","-c",script,str(SCRIPTS),str(path)],
                            capture_output=True,check=True,timeout=30)
 
+    def test_worker_refuses_foreign_pci_set_before_select_or_group(self):
+        self.worker_refusal(foreign=True)
+
+    def test_worker_refuses_cross_rank_mapping_disagreement_before_nccl_group(self):
+        self.worker_refusal(foreign=False)
+
+    def worker_refusal(self, foreign):
+        spec = importlib.util.spec_from_file_location("rccl_worker", SCRIPTS/"rccl-check.py")
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        torch = ModuleType("torch")
+        dist = ModuleType("torch.distributed")
+        torch.distributed = dist
+        torch.version = SimpleNamespace(hip="fixture")
+        torch.__version__ = "fixture"
+        torch.cuda = SimpleNamespace(is_available=lambda:True,device_count=lambda:4,
+                                     set_device=Mock(),current_device=lambda:0,
+                                     get_device_properties=lambda d:SimpleNamespace(name="Fixture",uuid="0"),
+                                     nccl=SimpleNamespace(version=lambda:"fixture"))
+        torch.set_num_threads=Mock()
+        torch.device=lambda *args: "cpu-fixture"
+        for name in ("is_available","is_gloo_available","is_nccl_available"):
+            setattr(dist,name,lambda:True)
+        dist.init_process_group=Mock()
+        dist.get_rank=lambda:0
+        dist.get_world_size=lambda:4
+        dist.new_group=Mock(side_effect=AssertionError("GPU group must not be created"))
+        dist.barrier=Mock()
+        snapshot={"library":dict(LIBRARY),"bdfs":BDFS[:]}
+        records=metadata()
+        if foreign:
+            snapshot["bdfs"][0]="0000:06:00.0"
+        else:
+            records[1]["hip_inventory"]["bdfs"]=[BDFS[1],BDFS[0],*BDFS[2:]]
+            records[1]["pci_bdf"]=BDFS[0]
+        env={"RANK":"0","LOCAL_RANK":"0","WORLD_SIZE":"4","LOCAL_WORLD_SIZE":"4",
+             "GROUP_RANK":"0","TORCHELASTIC_RUN_ID":"fresh"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(sys.modules,{"torch":torch,"torch.distributed":dist}), \
+             patch.dict(os.environ,env,clear=True), \
+             patch.object(worker.os,"geteuid",return_value=1000), \
+             patch.object(worker.os,"umask"), \
+             patch.object(worker,"reviewed_manifest",return_value=MANIFEST), \
+             patch.object(worker,"hip_snapshot",return_value=snapshot), \
+             patch.object(worker,"gather",return_value=records):
+            with self.assertRaises(v.Refuse):
+                worker.main(["--ranks","4","--log-dir",tmp,"--manifest","/unused",
+                             "--sha256","1"*64])
+            dist.new_group.assert_not_called()
+            self.assertFalse((Path(tmp)/"numerical.json").exists())
+            if foreign:
+                torch.cuda.set_device.assert_not_called()
+                dist.init_process_group.assert_not_called()
+            else:
+                dist.init_process_group.assert_called_once()
+
+    def test_evidence_sync_failure_never_leaves_success_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"numerical.json"
+            real_sync=os.fsync
+            def fail_dir(fd):
+                import stat
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("injected directory fsync")
+                real_sync(fd)
+            with patch.object(v.os,"fsync",side_effect=fail_dir):
+                with self.assertRaisesRegex(OSError,"directory fsync"):
+                    v.exclusive_text(path,"receipt")
+            self.assertFalse(path.exists())
+
     def test_control_json_rejects_duplicates_and_nonfinite(self):
         for payload in ('{"rank":0,"rank":1}', '{"value":NaN}', '{"value":Infinity}'):
             with self.subTest(payload=payload), self.assertRaises(v.Refuse):
@@ -409,6 +481,23 @@ class TransportTests(unittest.TestCase):
             bad = dict(report, version=version)
             with self.subTest(version=version), self.assertRaises(v.Refuse):
                 audit(bad, logs)
+
+    def test_nonprivate_and_unstable_log_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"rank-0.log"
+            path.write_text("fixture log")
+            path.chmod(0o644)
+            with self.assertRaises(v.Refuse):
+                t.read_file(path)
+            path.chmod(0o600)
+            self.assertEqual(t.read_file(path),"fixture log")
+            st=path.stat()
+            fields=("st_dev","st_ino","st_mode","st_uid","st_nlink","st_size","st_mtime_ns","st_ctime_ns")
+            changed=SimpleNamespace(**{k:getattr(st,k) for k in fields})
+            changed.st_ctime_ns+=1
+            with patch.object(t.os,"fstat",side_effect=[st,changed]):
+                with self.assertRaisesRegex(v.Refuse,"changed/oversized"):
+                    t.read_file(path)
 
     def test_symlink_log_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
