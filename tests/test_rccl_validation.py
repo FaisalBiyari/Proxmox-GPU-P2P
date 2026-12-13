@@ -20,14 +20,16 @@ t = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(t)
 
 C = {"ranks": 4, "size_mib": 1, "iters": 2, "warmup": 1, "timeout_seconds": 30}
+BOOT = "00000000-0000-0000-0000-000000000001"
+BDFS = [f"0000:{i+2:02x}:00.0" for i in range(C["ranks"])]
 
 
 def metadata(c=C):
     return [{"rank": i, "local_rank": i, "visible_count": c["ranks"],
              "config": c, "host": "guest", "run_id": "fresh", "pid": 100+i,
-             "log_dir": "/tmp/test", "uuid": str(i), "device": "AMD GPU",
+             "log_dir": "/tmp/test", "boot_id": BOOT, "uuid": str(i), "device": "AMD GPU",
              "runtime": {"torch": "fixture", "hip": "fixture", "rccl": "fixture"},
-             "environment": {}} for i in range(c["ranks"])]
+             "environment": {k: None for k in v.VISIBILITY + v.TUNING}} for i in range(c["ranks"])]
 
 
 def trial(i, c=C):
@@ -37,7 +39,7 @@ def trial(i, c=C):
 
 def fixture(c=C, modern=False):
     trials = [v.trial_result(trial(i,c),i,c) for i in range(c["iters"]+c["warmup"])]
-    report = {"version": 1, "kind": "rocm-rccl-fp32-sum", "config": c,
+    report = {"version": 2, "kind": "rocm-rccl-fp32-sum", "config": c,
               "ranks": metadata(c), "trials": trials, "summary": v.summary(trials,c),
               "transport": "NOT_VERIFIED"}
     logs = []
@@ -52,6 +54,10 @@ def fixture(c=C, modern=False):
         edges = [f"Channel {ch:02d}/0 : {r}[{r+2:x}000] -> {dst}[{dst+2:x}000] via P2P/IPC comm {ptr} nRanks {n:02d}" for ch in range(2)]
         logs.append("\n".join(prefix+x for x in [count,init,*edges])+"\n")
     return report, logs
+
+
+def audit(report, logs):
+    return t.audit(report, logs, BDFS)
 
 
 class ContractTests(unittest.TestCase):
@@ -86,6 +92,62 @@ class ContractTests(unittest.TestCase):
             data[1][key]=value
             with self.subTest(key=key), self.assertRaises(v.Refuse):
                 v.check_metadata(data,C)
+
+    def test_rank_metadata_strict_schema_and_types(self):
+        for key, value in (("rank", True), ("local_rank", 1.0), ("visible_count", 4.0),
+                           ("uuid", []), ("device", None), ("runtime", {}),
+                           ("environment", {}), ("boot_id", "invalid"),
+                           ("config", dict(C, ranks=4.0))):
+            data = metadata()
+            data[1][key] = value
+            with self.subTest(key=key), self.assertRaises(v.Refuse):
+                v.check_metadata(data, C)
+        for key in ("host", "run_id", "boot_id", "runtime", "environment"):
+            data = metadata()
+            for r in data:
+                del r[key]
+            with self.subTest(key=key), self.assertRaises(v.Refuse):
+                v.check_metadata(data, C)
+
+    def test_gpu_uuid_partial_or_case_duplicate_refused(self):
+        data = metadata()
+        data[0]["uuid"] = ""
+        with self.assertRaisesRegex(v.Refuse, "partial"):
+            v.check_metadata(data, C)
+        data = metadata()
+        data[0]["uuid"], data[1]["uuid"] = "GPU-ABCD", "gpu-abcd"
+        with self.assertRaisesRegex(v.Refuse, "duplicate"):
+            v.check_metadata(data, C)
+        for r in data:
+            r["uuid"] = ""
+        v.check_metadata(data, C)  # PCI manifest gate is still mandatory
+
+    def test_invalid_shared_identity_even_if_all_ranks_agree(self):
+        for key, value in (("host", "guest:other"), ("run_id", "none"),
+                           ("log_dir", "relative"), ("boot_id", "0"*36),
+                           ("runtime", {"torch": "fixture", "hip": "None", "rccl": "fixture"})):
+            data = metadata()
+            for r in data:
+                r[key] = value
+            with self.subTest(key=key), self.assertRaises(v.Refuse):
+                v.check_metadata(data, C)
+
+    def test_control_json_rejects_duplicates_and_nonfinite(self):
+        for payload in ('{"rank":0,"rank":1}', '{"value":NaN}', '{"value":Infinity}'):
+            with self.subTest(payload=payload), self.assertRaises(v.Refuse):
+                v.decode_json(payload)
+        self.assertEqual(v.decode_json('{"value":1}'), {"value": 1})
+
+    def test_trial_result_rejects_ambiguous_types_and_missing_fields(self):
+        for key, val in (("rank", True), ("trial", False), ("seconds", True)):
+            data = trial(0)
+            data[1][key] = val
+            with self.subTest(key=key), self.assertRaises(v.Refuse):
+                v.trial_result(data, 0, C)
+        data = trial(0)
+        del data[0]["first"]
+        with self.assertRaises(v.Refuse):
+            v.trial_result(data, 0, C)
 
     def test_slowest_rank_and_ring_factor(self):
         r=v.trial_result(trial(0),0,C)
@@ -129,7 +191,7 @@ class TransportTests(unittest.TestCase):
     def test_old_and_modern_logs(self):
         for modern in (False,True):
             r,l=fixture(modern=modern)
-            a=t.audit(r,l)
+            a=audit(r,l)
             self.assertEqual(a["collective_channels"],2)
             self.assertEqual(a["observed_edges"],8)
             self.assertEqual(a["transports"],["P2P/IPC"])
@@ -138,7 +200,7 @@ class TransportTests(unittest.TestCase):
         r,l=fixture()
         l[2]=l[2].replace("P2P/IPC","P2P/IPC/read/CE")
         l[3]=l[3].replace("P2P/IPC","P2P/direct pointer/read")
-        t.audit(r,l)
+        audit(r,l)
 
     def test_fallback_and_unrecognized_path(self):
         r,l=fixture()
@@ -147,15 +209,15 @@ class TransportTests(unittest.TestCase):
             bad=l.copy()
             bad[1]=bad[1].replace("P2P/IPC",path,1)
             with self.subTest(path=path), self.assertRaises(v.Refuse):
-                t.audit(r,bad)
+                audit(r,bad)
 
     def test_missing_channel_or_rank(self):
         r,l=fixture()
         with self.assertRaises(v.Refuse):
-            t.audit(r,l[:-1])
+            audit(r,l[:-1])
         l[0]="\n".join(x for x in l[0].splitlines() if "Channel 01" not in x)
         with self.assertRaises(v.Refuse):
-            t.audit(r,l)
+            audit(r,l)
 
     def test_foreign_process_communicator_bus_and_warning(self):
         r,l=fixture()
@@ -165,11 +227,11 @@ class TransportTests(unittest.TestCase):
             bad[1]=bad[1].replace(old,new)
             self.assertNotEqual(bad,l)
             with self.subTest(old=old), self.assertRaises(v.Refuse):
-                t.audit(r,bad)
+                audit(r,bad)
         bad=l.copy()
         bad[0]+="guest:100:1 [0] NCCL WARN runtime error\n"
         with self.assertRaises(RuntimeError):
-            t.audit(r,bad)
+            audit(r,bad)
 
     def test_disconnected_channels(self):
         r,l=fixture()
@@ -177,7 +239,7 @@ class TransportTests(unittest.TestCase):
         l[1]=l[1].replace("2[4000]","0[2000]")
         l[3]=l[3].replace("0[2000]","2[4000]")
         with self.assertRaisesRegex(v.Refuse,"connectivity"):
-            t.audit(r,l)
+            audit(r,l)
 
     def test_receipt_tamper(self):
         r,l=fixture()
@@ -186,9 +248,44 @@ class TransportTests(unittest.TestCase):
             bad=copy.deepcopy(r)
             bad["trials"][0][key]=val
             with self.subTest(key=key), self.assertRaises(v.Refuse):
-                t.audit(bad,l)
+                audit(bad,l)
         with self.assertRaises(v.Refuse):
             t.no_duplicates([("x",1),("x",2)])
+
+    def test_manifest_inventory_mismatch_and_missing_identity(self):
+        report, logs = fixture()
+        self.assertEqual(t.audit(report, logs, list(reversed(BDFS)))["ranks"], 4)
+        for bdfs in (BDFS[:-1], BDFS[:-1] + [BDFS[0]], BDFS[:-1] + ["0000:06:00.0"],
+                     BDFS[:-1] + ["0000:05:20.0"]):
+            with self.subTest(bdfs=bdfs), self.assertRaises(v.Refuse):
+                t.audit(report, logs, bdfs)
+
+    def test_foreign_log_device_refused(self):
+        report, logs = fixture()
+        logs[0] = logs[0].replace(" [0] NCCL INFO ", " [1] NCCL INFO ")
+        with self.assertRaisesRegex(v.Refuse, "foreign evidence device"):
+            audit(report, logs)
+
+    def test_stale_boot_and_copied_directory_refused(self):
+        report, _ = fixture()
+        t.check_run_context(report, Path("/tmp/test"), BOOT)
+        for directory, boot in ((Path("/tmp/other"), BOOT),
+                                (Path("/tmp/test"), "00000000-0000-0000-0000-000000000002")):
+            with self.subTest(directory=directory, boot=boot), self.assertRaises(v.Refuse):
+                t.check_run_context(report, directory, boot)
+
+    def test_strict_receipt_version_and_trial_fields(self):
+        report, logs = fixture()
+        for key, value in (("trial", False), ("warmup", 1), ("wrong", False),
+                           ("verified_ranks", 4.0), ("rank_seconds", "1234")):
+            bad = copy.deepcopy(report)
+            bad["trials"][0][key] = value
+            with self.subTest(key=key), self.assertRaises(v.Refuse):
+                audit(bad, logs)
+        for version in (1, 2.0, True):
+            bad = dict(report, version=version)
+            with self.subTest(version=version), self.assertRaises(v.Refuse):
+                audit(bad, logs)
 
     def test_symlink_log_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
