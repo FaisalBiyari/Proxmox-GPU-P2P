@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: MIT
 """Offline launcher security tests; no vLLM, ROCm or GPU required."""
+import http.server
 import importlib.util
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
+import threading
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,13 +39,15 @@ class Launcher(unittest.TestCase):
         self.venv = self.base / "venv"
         (self.venv / "bin").mkdir(parents=True)
         (self.venv / "pyvenv.cfg").touch()
+        (self.venv / "bin/activate").write_text("# synthetic activation\n")
+        (self.venv / "bin/python").symlink_to(Path(sys.executable).resolve())
         exe = self.venv / "bin/vllm"
         exe.write_text("#!/bin/sh\nexit 0\n")
         exe.chmod(0o755)
         self.model = self.base / "model with spaces"
         self.model.mkdir()
         (self.model / "config.json").write_text("{}")
-        (self.model / "model.safetensors").touch()
+        (self.model / "model.safetensors").write_bytes(b"fixture")
         self.uid = os.getuid()
         # In normal CI the runner is unprivileged. Do not run the launcher
         # as root or monkeypatch production filesystem ownership.
@@ -158,10 +164,88 @@ class Launcher(unittest.TestCase):
     def test_unsafe_parent_rejected(self):
         self.base.chmod(0o777)
         try:
-            with self.assertRaisesRegex(p.Refuse, "parent directory"):
+            with self.assertRaisesRegex(p.Refuse, "unsafe directory|parent directory"):
                 self.launch()
         finally:
             self.base.chmod(0o700)
+
+    def test_model_symlink_and_special_files_refused(self):
+        target = self.base / "outside"
+        target.write_text("outside")
+        for name, make in (("link", lambda q: q.symlink_to(target)),
+                           ("fifo", lambda q: os.mkfifo(q))):
+            item = self.model / name
+            make(item)
+            try:
+                with self.subTest(name=name), self.assertRaises(p.Refuse):
+                    self.launch()
+            finally:
+                item.unlink()
+
+    def test_nested_untrusted_mode_refused(self):
+        nested = self.model / "tokenizer"
+        nested.mkdir()
+        file = nested / "config.json"
+        file.write_text("{}")
+        file.chmod(0o666)
+        with self.assertRaises(p.Refuse):
+            self.launch()
+        file.chmod(0o644)
+        nested.chmod(0o777)
+        with self.assertRaises(p.Refuse):
+            self.launch()
+
+    def test_empty_model_files_refused(self):
+        weights = self.model / "model.safetensors"
+        weights.write_bytes(b"")
+        with self.assertRaisesRegex(p.Refuse, "empty safetensors"):
+            self.launch()
+
+    def test_activation_and_executable_paths_refused(self):
+        activate = self.venv / "bin/activate"
+        activate.chmod(0o666)
+        with self.assertRaises(p.Refuse):
+            self.launch()
+        activate.chmod(0o644)
+        exe = self.venv / "bin/vllm"
+        exe.rename(self.base / "other-exe")
+        exe.symlink_to(self.base / "other-exe")
+        with self.assertRaises(p.Refuse):
+            self.launch()
+
+    def test_venv_and_model_root_aliases_refused(self):
+        alias = self.base / "alias"
+        alias.symlink_to(self.venv, target_is_directory=True)
+        with self.assertRaises(p.Refuse):
+            p.validate_venv(alias, self.uid)
+        alias.unlink()
+        alias.symlink_to(self.model, target_is_directory=True)
+        with self.assertRaises(p.Refuse):
+            p.local_model(alias, self.uid)
+
+    def test_loader_overrides_and_python_environment(self):
+        for name in ("LD_PRELOAD", "LD_AUDIT"):
+            with self.subTest(name=name), self.assertRaises(p.Refuse):
+                self.launch(env={name: "untrusted.so"})
+        _, env, _ = self.launch(env={"PYTHONSTARTUP": "/tmp/untrusted",
+                                      "PYTHONUSERBASE": "/tmp/userbase",
+                                      "LD_LIBRARY_PATH": "/reviewed/rocm"})
+        self.assertNotIn("PYTHONSTARTUP", env)
+        self.assertNotIn("PYTHONUSERBASE", env)
+        self.assertEqual(env["PYTHONNOUSERSITE"], "1")
+        self.assertEqual(env["PYTHONSAFEPATH"], "1")
+        self.assertEqual(env["LD_LIBRARY_PATH"], "/reviewed/rocm")
+
+    def test_wrapper_refuses_unsafe_activation_before_sourcing(self):
+        marker = self.base / "activation-ran"
+        activate = self.venv / "bin/activate"
+        activate.write_text("touch -- " + repr(str(marker)) + "\n")
+        activate.chmod(0o666)
+        result = subprocess.run(["bash", str(ROOT / "examples/vllm-tp4-serve.sh"),
+                                 "--venv", str(self.venv), "--plan"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists())
 
     def test_preflight_never_receives_key_and_refuses_missing_cli(self):
         argv, env, key = self.launch()
@@ -212,6 +296,114 @@ class ApiProbe(unittest.TestCase):
                 return (status, body) if token == KEY else (401, b"{}")
             with self.assertRaises(probe.policy.Refuse):
                 probe.verify(8000, KEY, "p2p-model", request)
+
+
+    def test_duplicate_or_nonfinite_model_json_refused(self):
+        for body in (b'{"data":[],"data":[{"id":"p2p-model"}]}',
+                     b'{"data":[{"id":"p2p-model","x":NaN}]}'):
+            def request(port, token=None):
+                return (200, body) if token == KEY else (401, b"{}")
+            with self.assertRaises(probe.policy.Refuse):
+                probe.verify(8000, KEY, "p2p-model", request)
+
+    def test_ownership_refusal_precedes_http_headers(self):
+        with patch.object(probe.http.client, "HTTPConnection") as connection:
+            conn = connection.return_value
+            with patch.object(probe.identity, "verify_connected",
+                              side_effect=probe.identity.Refuse("wrong peer")):
+                with self.assertRaises(probe.identity.Refuse):
+                    probe.request(8000, KEY, expected_identity="fixture", uid=1000)
+            conn.connect.assert_called_once()
+            conn.request.assert_not_called()
+            conn.close.assert_called_once()
+            self.assertEqual(conn.auto_open, 0)
+
+
+class ProcessIdentity(unittest.TestCase):
+    def test_boot_pid_and_ticks(self):
+        ident = probe.identity.process_identity(os.getpid(), os.geteuid())
+        boot, pid, ticks = probe.identity.identity(ident)
+        self.assertEqual(pid, os.getpid())
+        self.assertGreater(ticks, 0)
+        self.assertEqual(probe.identity.assert_process(ident, os.geteuid()), pid)
+        for wrong in (f"{boot}:{pid}:{ticks+1}",
+                      f"00000000-0000-0000-0000-000000000001:{pid}:{ticks}"):
+            with self.assertRaises(probe.identity.Refuse):
+                probe.identity.assert_process(wrong, os.geteuid())
+
+    def test_malformed_identity_and_exited_stat_refused(self):
+        for bad in ("", "fixture", "00000000-0000-0000-0000-000000000000:1:1",
+                    "00000000-0000-0000-0000-000000000001:0:1"):
+            with self.assertRaises(probe.identity.Refuse):
+                probe.identity.identity(bad)
+        tail = " ".join(["S"] + ["0"] * 18 + ["99"])
+        self.assertEqual(probe.identity.start_ticks("123 (a tricky ) name) " + tail, 123), 99)
+        with self.assertRaises(probe.identity.Refuse):
+            probe.identity.start_ticks("123 (dead) " + tail.replace("S", "Z", 1), 123)
+
+    def test_exact_tcp_tuple_and_ambiguous_inode(self):
+        local, remote = "0100007F:1F40", "0100007F:BEEF"
+        line = f"0: {local} {remote} 01 0:0 0:0 0 1000 0 12345"
+        self.assertEqual(probe.identity.established_inode([line], local, remote), 12345)
+        self.assertIsNone(probe.identity.established_inode([line], remote, local))
+        self.assertIsNone(probe.identity.established_inode([line.replace(" 01 ", " 06 ")], local, remote))
+        self.assertIsNone(probe.identity.established_inode([line.replace("12345", "0")], local, remote))
+        with self.assertRaises(probe.identity.Refuse):
+            probe.identity.established_inode([line, line], local, remote)
+
+    def local_http(self):
+        received = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                token = self.headers.get("Authorization")
+                received.append(token)
+                good = token == "Bearer " + KEY
+                body = b'{"data":[{"id":"p2p-model"}]}' if good else b"{}"
+                self.send_response(200 if good else 401)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        def close():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(close)
+        return server.server_port, received
+
+    def test_real_loopback_owner_accepts_all_three_requests(self):
+        port, received = self.local_http()
+        uid = os.geteuid()
+        ident = probe.identity.process_identity(os.getpid(), uid)
+        self.assertTrue(probe.verify(port, KEY, "p2p-model",
+                       lambda port, token=None: probe.request(port, token,
+                                                            expected_identity=ident, uid=uid)))
+        self.assertEqual(received, [None, "Bearer " + "A"*32, "Bearer " + KEY])
+
+    def test_real_unrelated_listener_receives_no_request(self):
+        port, received = self.local_http()
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(20)"])
+        def stop():
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=5)
+        self.addCleanup(stop)
+        uid = os.geteuid()
+        ident = probe.identity.process_identity(child.pid, uid)
+        real_check = probe.identity.verify_connected
+        with patch.object(probe.identity, "verify_connected",
+                          side_effect=lambda sock, expected, uid: real_check(sock, expected, uid,
+                                                                           timeout=0.25)):
+            with self.assertRaisesRegex(probe.identity.Refuse, "not owned"):
+                probe.request(port, KEY, expected_identity=ident, uid=uid)
+        self.assertEqual(received, [])
 
 
 if __name__ == "__main__":
