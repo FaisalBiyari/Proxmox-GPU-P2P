@@ -371,9 +371,15 @@ def remove_rescan(acs, topo, port, bus_rescan):
         try:
             trigger(remove)
             require(not (topo.pci / port).exists(), f"{port}: device still present after removal")
-        except (Exception, KeyboardInterrupt):
-            # Try the same scoped recovery; never fall back to a global rescan.
-            trigger(rescan)
+        except (Exception, KeyboardInterrupt) as removal_error:
+            # Removal may have succeeded despite an error/short write.
+            # Try exactly one parent-bus rescan; preserve both errors if
+            # re-enumeration also fails. Never repeat the removal or rescan.
+            try:
+                trigger(rescan)
+            except (Exception, KeyboardInterrupt) as rescan_error:
+                raise Refuse(f"removal uncertain ({removal_error}); "
+                             f"one scoped rescan also failed ({rescan_error})") from rescan_error
             raise
         trigger(rescan)
 
