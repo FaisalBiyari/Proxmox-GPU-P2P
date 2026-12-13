@@ -266,7 +266,15 @@ def write_receipt(path, value):
         raise
 
 
-def invoke(args, guest, *, uid, runner=subprocess.run, env=None):
+def run_benchmark(argv, **kwargs):
+    # Unlike subprocess.run's exception path, do not automatically send
+    # SIGKILL to a potentially kernel-blocked GPU process on interruption.
+    kwargs.pop("check")
+    process = subprocess.Popen(argv, **kwargs)
+    return subprocess.CompletedProcess(argv, process.wait())
+
+
+def invoke(args, guest, *, uid, runner=run_benchmark, env=None):
     require(uid != 0, "run raw peer benchmark as the dedicated unprivileged guest user")
     directory = private_dir(args.log_dir, uid)
     manifest = guest.read_manifest(args.manifest, args.sha256, guest.compiler())
