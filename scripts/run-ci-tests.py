@@ -22,6 +22,7 @@ MINIMUM = {
     "test_install_host": 34,
     "test_licensing": 6,
     "test_public_evidence": 9,
+    "test_peer3_evidence": 16,
     "test_rccl_validation": 26,
     "test_rom_evidence": 11,
     "test_rom_arithmetic": 5,

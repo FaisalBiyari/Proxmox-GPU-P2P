@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -210,4 +211,10 @@ class RunnerContract(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--cpp-fixture":
+        result = p.audit_log(Path(sys.argv[2]).read_bytes(), C)
+        if result["pairs"] != 2 or result["verified_transfers"] != 18 or result["timed_transfers"] != 12:
+            raise RuntimeError("wrong CPU fixture coverage")
+        print("PEER3 C++/PYTHON EVIDENCE CONTRACT PASS (synthetic CPU only)")
+    else:
+        unittest.main()

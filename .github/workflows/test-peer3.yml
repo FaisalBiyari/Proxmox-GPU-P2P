@@ -16,6 +16,8 @@ jobs:
         run: |
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all tests/test_peer3.cpp -o /tmp/test-peer3
           /tmp/test-peer3
+          /tmp/test-peer3 --emit-v2-fixture > /tmp/peer3-cpu-evidence.log
+          python3 -I tests/test_peer3_evidence.py --cpp-fixture /tmp/peer3-cpu-evidence.log
   hip-compile:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -35,5 +37,7 @@ jobs:
           hipcc -std=c++17 -O2 --offload-arch=gfx1030 scripts/peer3.cu -o /tmp/peer3
           /tmp/peer3 --help
           if /tmp/peer3 --devices 1; then exit 1; fi
-          if /tmp/peer3 --devices 2 --iters 0; then exit 1; fi
+          if /tmp/peer3 --devices 2; then exit 1; fi
+          if /tmp/peer3 --devices 2 --expected-bdfs 0000:02:00.0,0000:02:00.0; then exit 1; fi
+          if /tmp/peer3 --devices 2 --expected-bdfs 0000:02:00.0,0000:03:00.0 --iters 0; then exit 1; fi
           echo 'HIP BUILD PASS; no physical GPUs or peer transfers tested'

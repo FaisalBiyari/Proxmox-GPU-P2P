@@ -242,7 +242,24 @@ void cleanup_order_and_failures() {
     assert((calls == std::vector<int>{0,1}));
 }
 
-int main() {
+int main(int argc,char** argv) {
+    if(argc==2 && std::string(argv[1])=="--emit-v2-fixture") {
+        // Emit the real shared C++ numerical log using CPU buffers only.
+        // Never deploy this test binary as the actual HIP benchmark.
+        auto o=options({"--devices","2","--expected-bdfs","0000:02:00.0,0000:03:00.0",
+                        "--size-mib","1","--iters","2","--warmup","1"});
+        FakeBackend backend;
+        std::cout<<"PEER3 EVIDENCE v2\nHIP runtime=1 driver=1\n"
+                 <<"GPU 0 pci=0000:02:00.0 name=CPU fixture arch=fixture VRAM_bytes=1\n"
+                 <<"GPU 1 pci=0000:03:00.0 name=CPU fixture arch=fixture VRAM_bytes=1\n"
+                 <<"CONFIG devices=2 size_MiB=1 warmup=1 iters=2 seed="<<o.seed
+                 <<" timing=host_enqueue_to_stream_completion verification=full_owner_local_CPU_readback\n";
+        const auto c=run_all(backend,o,std::cout,o.expected_bdfs);
+        std::cout<<"PEER3: PASS pairs="<<c.pairs<<" verified_transfers="<<c.transfers
+                 <<" timed_transfers="<<c.timed<<" wrong=0\n";
+        return 0;
+    }
+    require(argc==1,"unexpected CPU fixture argument");
     cli();pci_identity();patterns();good_matrix();preflight();faults();chunk_tail();timing();cleanup_order_and_failures();
     std::cout<<"PEER3 CPU CONTRACT: PASS (9 test groups, 11 transfer fault modes, 9 cleanup refusal cases, PCI identity mismatch/drift refusal)\n";
 }
