@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MINIMUM = {
     "test_ci_gate": 6,
     "test_acs_policy": 42,
-    "test_bar_recovery": 57,
+    "test_bar_recovery": 62,
     "test_gen_vm_args": 55,
     "test_guest_identity": 39,
     "test_install_host": 41,

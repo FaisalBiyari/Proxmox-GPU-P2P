@@ -21,6 +21,7 @@ GUARD = Path("/usr/local/sbin/gpu-p2p-vm-guard.py")
 ACS = Path("/usr/local/sbin/gpu-p2p-acs.py")
 PENDING = "rescan-recovery.json"
 READY = "rescan-ready.json"
+MAX_PENDING = 16 * 1024 * 1024
 BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 
 
@@ -334,12 +335,49 @@ def recovery_idle(guard):
     all_vms_stopped(guard)
 
 
+def evidence_bytes(payload):
+    raw = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    require(0 < len(raw) <= MAX_PENDING, "recovery evidence exceeds bound")
+    return raw
+
+
+def exists(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def evidence_snapshot(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def require_evidence(path, expected, limit=MAX_PENDING):
+    if expected is None:
+        require(not exists(path), f"unexpected recovery evidence: {path.name}")
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+                and 0 < st.st_size <= limit, f"unsafe recovery evidence: {path.name}")
+        raw = f.read(limit + 1)
+        require(len(raw) == st.st_size and evidence_snapshot(st) == evidence_snapshot(os.fstat(f.fileno())),
+                f"recovery evidence changed while reading: {path.name}")
+    require(evidence_snapshot(st) == evidence_snapshot(path.lstat()) and raw == evidence_bytes(expected),
+            f"recovery evidence changed: {path.name}")
+
+
 def atomic_json(path, payload):
+    raw = evidence_bytes(payload)
     fd, temp = tempfile.mkstemp(prefix=".rescan-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
-            f.write("\n")
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            require(f.write(raw) == len(raw), "short recovery evidence write")
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, path)
@@ -429,14 +467,31 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
         plans.append((job, missing, rescan))
     if mode == "check":
         require(not any(missing for _, missing, _ in plans), "unassigned BAR0 remains")
+        baseline = resource_snapshot(topo)
+        topo = factory()
+        require(inventory(topo) == before, "PCI inventory changed during recovery check")
         for job, _, _ in plans:
             inspect(topo, job, pattern, bus_root, after=True)
+        require_snapshot_unchanged(resource_snapshot(topo), baseline)
+        recheck_context()
+        require_evidence(state / PENDING, None)
         return
     if mode == "dry-run":
+        recheck_context()
+        require_evidence(state / PENDING, None)
         return
     mutate = any(missing for _, missing, _ in plans)
     idle()
     recheck_context()
+    def recheck_final(expected_state):
+        idle()
+        recheck_context()
+        current = factory()
+        require(inventory(current) == before, "PCI inventory changed during readiness publication")
+        for job, _, _ in plans:
+            inspect(current, job, pattern, bus_root, after=True)
+        require_snapshot_unchanged(resource_snapshot(current), expected_state)
+
     if mutate:
         journal = acs.Journal(state, boot)
         require(not journal.records, "restore existing ACS journal before PCI removal")
@@ -448,9 +503,12 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
         expected_state = resource_snapshot(topo)
         evidence = {"boot_id": boot, "targets": [p[0][1] for p in plans],
                     "before": before, "resources_before": expected_state}
-        atomic_json(state / PENDING, evidence)
+        pending = evidence
+        require_evidence(state / PENDING, None)
+        atomic_json(state / PENDING, pending)
         # A stale ready record cannot override a pending marker.
         try:
+            require_evidence(state / PENDING, pending)
             for job, missing, rescan in plans:
                 if not missing:
                     continue
@@ -462,8 +520,10 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
                 require_snapshot_unchanged(resource_snapshot(topo), expected_state)
                 # Retain the per-attempt baseline even if the operation is
                 # interrupted. Never discard the initial evidence.
-                atomic_json(state / PENDING, {**evidence, "active_target": job[1],
-                                              "expected_before_attempt": expected_state})
+                require_evidence(state / PENDING, pending)
+                pending = {**evidence, "active_target": job[1],
+                           "expected_before_attempt": expected_state}
+                atomic_json(state / PENDING, pending)
                 # The durable marker write can take time. Recheck the
                 # complete pre-write plan after it, not just before it.
                 idle()
@@ -473,21 +533,23 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
                 require(inspect(topo, job, pattern, bus_root) == (missing, rescan),
                         "rescan plan changed after marking attempt")
                 require_snapshot_unchanged(resource_snapshot(topo), expected_state)
+                require_evidence(state / PENDING, pending)
                 operation(acs, topo, job[1], rescan)
                 verified = verify(factory, job, pattern, before, bus_root)
                 observed = resource_snapshot(verified)
                 require_snapshot_unchanged(observed, expected_state, job[2])
                 expected_state = observed
-            idle()
-            recheck_context()
-            topo = factory()
-            require(inventory(topo) == before, "PCI inventory changed during recovery")
-            for job, _, _ in plans:
-                inspect(topo, job, pattern, bus_root, after=True)
-            require_snapshot_unchanged(resource_snapshot(topo), expected_state)
+                require_evidence(state / PENDING, pending)
             publish_ready(state, {"boot_id": boot, "config": guard.rescan_fingerprint(data)},
-                          pending=True, recheck=recheck_context)
+                          pending=pending, recheck=lambda: recheck_final(expected_state))
         except (Exception, KeyboardInterrupt) as exc:
+            # Preserve altered evidence rather than overwrite it; recreate
+            # a missing interlock from our captured record where possible.
+            if not exists(state / PENDING):
+                try:
+                    atomic_json(state / PENDING, pending)
+                except (Exception, KeyboardInterrupt) as restore:
+                    raise Refuse("recovery incomplete and missing marker could not be restored; keep host offline") from restore
             raise Refuse(f"recovery incomplete: {exc}; retain recovery evidence; "
                          "managed VM starts blocked if interlock remains; recover offline") from exc
     else:
@@ -495,8 +557,9 @@ def recover(factory, jobs, pattern, acs, data, guard, state=STATE, mode="apply",
         require(inventory(topo) == before, "PCI inventory changed during no-op qualification")
         for job, _, _ in plans:
             inspect(topo, job, pattern, bus_root, after=True)
+        expected_state = resource_snapshot(topo)
         publish_ready(state, {"boot_id": boot, "config": guard.rescan_fingerprint(data)},
-                      pending=False, recheck=recheck_context)
+                      pending=None, recheck=lambda: recheck_final(expected_state))
     print("BAR rescan: verified expected assignments, PCI inventory and VFIO binding")
 
 
@@ -506,19 +569,25 @@ def publish_ready(state, payload, *, pending, recheck):
     # marker where possible and invalidate ready. Never report success.
     marker = state / PENDING
     ready = state / READY
-    evidence = json.loads(marker.read_text()) if pending else None
     try:
         recheck()
+        require_evidence(marker, pending)
+        require_evidence(ready, None)
         atomic_json(ready, payload)
         recheck()
-        if pending:
+        require_evidence(ready, payload, 4096)
+        require_evidence(marker, pending)
+        if pending is not None:
             marker.unlink()
             sync_dir(state)
+        recheck()
+        require_evidence(marker, None)
+        require_evidence(ready, payload, 4096)
     except (Exception, KeyboardInterrupt):
         failures = []
-        if pending and not marker.exists():
+        if pending is not None and not exists(marker):
             try:
-                atomic_json(marker, evidence)
+                atomic_json(marker, pending)
             except (Exception, KeyboardInterrupt):
                 failures.append("pending marker could not be restored")
         try:
@@ -552,7 +621,7 @@ def load(path, name):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     op = p.add_mutually_exclusive_group()
     op.add_argument("--discover", action="store_true")
     op.add_argument("--dry-run", action="store_true")

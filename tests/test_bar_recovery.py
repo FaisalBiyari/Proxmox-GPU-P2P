@@ -516,6 +516,80 @@ class FixtureTests(unittest.TestCase):
             self.recover(recheck_config=changed)
         self.assertFalse((self.state / r.READY).exists())
 
+    def test_changed_attempt_marker_blocks_pci_write(self):
+        self.set_bar(0)
+        save=r.atomic_json
+        def corrupt(path,payload):
+            save(path,payload)
+            if path.name==r.PENDING and "active_target" in payload:
+                path.write_text("{}\n")
+        with patch.object(r,"atomic_json",side_effect=corrupt):
+            with self.assertRaisesRegex(r.Refuse,"recovery evidence changed"):
+                self.recover()
+        self.assertEqual(self.operations,[])
+        self.assertEqual((self.state/r.PENDING).read_text(),"{}\n")
+        self.assertFalse((self.state/r.READY).exists())
+
+    def test_deleted_attempt_marker_restored_without_pci_write(self):
+        self.set_bar(0)
+        save=r.atomic_json
+        removed=False
+        def delete_once(path,payload):
+            nonlocal removed
+            save(path,payload)
+            if path.name==r.PENDING and "active_target" in payload and not removed:
+                removed=True
+                path.unlink()
+        with patch.object(r,"atomic_json",side_effect=delete_once):
+            with self.assertRaisesRegex(r.Refuse,"recovery incomplete"):
+                self.recover()
+        self.assertEqual(self.operations,[])
+        self.assertTrue((self.state/r.PENDING).exists())
+        self.assertFalse((self.state/r.READY).exists())
+
+    def test_late_pci_drift_after_ready_write_retains_pending(self):
+        self.set_bar(0)
+        other=self.add(OTHER,self.parent,"0x020000","unbound")
+        save=r.atomic_json
+        def drift(path,payload):
+            save(path,payload)
+            if path.name==r.READY:
+                (other/"resource").write_text("0x1000 0x1fff 0x200\n")
+        with patch.object(r,"atomic_json",side_effect=drift):
+            with self.assertRaisesRegex(r.Refuse,"outside recovery subtree"):
+                self.recover()
+        self.assertEqual(len(self.operations),1)
+        self.assertTrue((self.state/r.PENDING).exists())
+        self.assertFalse((self.state/r.READY).exists())
+
+    def test_noop_late_pci_drift_invalidates_readiness(self):
+        other=self.add(OTHER,self.parent,"0x020000","unbound")
+        save=r.atomic_json
+        def drift(path,payload):
+            save(path,payload)
+            if path.name==r.READY:
+                (other/"resource").write_text("0x1000 0x1fff 0x200\n")
+        with patch.object(r,"atomic_json",side_effect=drift):
+            with self.assertRaisesRegex(r.Refuse,"outside recovery subtree"):
+                self.recover()
+        self.assertEqual(self.operations,[])
+        self.assertFalse((self.state/r.READY).exists())
+
+    def test_pending_record_unsafe_mode_and_size_refused(self):
+        path=self.state/r.PENDING
+        data={"fixture":1}
+        r.atomic_json(path,data)
+        r.require_evidence(path,data)
+        path.chmod(0o644)
+        with self.assertRaisesRegex(r.Refuse,"unsafe recovery evidence"):
+            r.require_evidence(path,data)
+        path.chmod(0o600)
+        with patch.object(r,"MAX_PENDING",2):
+            with self.assertRaisesRegex(r.Refuse,"exceeds bound"):
+                r.atomic_json(path,data)
+        with self.assertRaisesRegex(r.Refuse,"unsafe recovery evidence"):
+            r.require_evidence(path,data,limit=2)
+
     def test_readiness_duplicate_keys_mode_and_size_refused(self):
         ready = self.state / r.READY
         self.recover()
