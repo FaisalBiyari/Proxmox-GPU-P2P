@@ -8,7 +8,7 @@ qm showcmd inspection can activate VM storage; use it only during maintenance.
 """
 import argparse
 import hashlib
-import importlib.util
+import contextlib
 import itertools
 import json
 import os
@@ -17,6 +17,7 @@ import re
 import shlex
 import stat
 import sys
+import types
 
 PCI = Path("/sys/bus/pci/devices")
 CONF = Path("/etc/gpu-p2p.conf")
@@ -30,6 +31,9 @@ PREF64 = 0x102000
 BAD = 0x30000000
 BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
 VMID = re.compile(r"[1-9][0-9]{2,8}")
+MAX_BUNDLE_FILE = 256 * 1024
+MAX_COMPANION = 4 * 1024 * 1024
+ROM_BYTES = 262144
 FILES = ("profile.json", "p2p-profile.h", "qemu-args.txt", "host-map.json",
          "guest-expected.json", "verify-identity.args", "ownership.conf", "SHA256SUMS")
 
@@ -43,19 +47,68 @@ def require(ok, msg):
         raise Refuse(msg)
 
 
+def file_snapshot(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+            info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def stable_bytes(fd, limit, label, *, exact_size=None, private=False):
+    """Consume the exact validated descriptor; never reopen after a check."""
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and not info.st_mode & 0o7022 and 0 < info.st_size <= limit,
+                f"{label}: invalid regular file size or mode")
+        require(not private or stat.S_IMODE(info.st_mode) == 0o600,
+                f"{label}: expected private 0600 evidence file")
+        require(exact_size is None or info.st_size == exact_size,
+                f"{label}: unexpected file size")
+        raw = stream.read(limit + 1)
+        require(len(raw) == info.st_size and file_snapshot(info) ==
+                file_snapshot(os.fstat(stream.fileno())), f"{label}: file changed while reading")
+    return raw
+
+
 def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    require(spec is not None and spec.loader is not None, f"missing companion {path}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    checked_directory(path.parent)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not info.st_mode & 0o7022, f"{path}: unsafe privileged companion")
+    except BaseException:
+        os.close(fd)
+        raise
+    raw = stable_bytes(fd, MAX_COMPANION, path)
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    return module
+
+
+def guard_path():
+    # Fallback is permitted only for a reviewed source checkout, never
+    # when an installed companion is absent or a broken symlink.
+    if HERE == Path("/usr/local/sbin"):
+        return HERE / "gpu-p2p-vm-guard.py"
+    return HERE.parent / "hooks" / "vm-guard.py"
 
 
 def companions():
-    guard = HERE / "gpu-p2p-vm-guard.py"
-    if not guard.exists():
-        guard = HERE.parent / "hooks" / "vm-guard.py"
-    return load("p2p_guard", guard), load("p2p_profile", HERE / "compile-rom-profile.py")
+    return (load("p2p_guard", guard_path()),
+            load("p2p_profile", HERE / "compile-rom-profile.py"))
+
+
+@contextlib.contextmanager
+def locked_companions(mutating):
+    # Lock order matches installer and recovery. Verification invoked by
+    # the pre-start hook MUST NOT reacquire its already-held host lock.
+    # All generator modes share the ACS lock with installer/recovery.
+    bootstrap = load("p2p_lock_guard", guard_path())
+    acs = load("p2p_lock_acs", HERE / "gpu-p2p-acs.py")
+    with (bootstrap.host_lock() if mutating else contextlib.nullcontext()):
+        with acs.locked_state():
+            yield companions()
 
 
 def canonical_gpus(text):
@@ -340,30 +393,109 @@ def artifacts(meta, data, entries, compiler):
     return result
 
 
-def write_bundle(directory, files):
-    # Exclusive creation prevents replacing any previously reviewed bundle.
-    checked_directory(directory.parent)
-    require(directory.is_absolute() and str(directory) == str(directory.parent / directory.name),
-            "bundle output must be an absolute canonical path")
-    directory.mkdir(mode=0o700)
-    created = []
+def sync_dir(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        for name, content in files.items():
-            path = directory / name
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            created.append(path)
-            with os.fdopen(fd, "w") as f:
-                f.write(content)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_new(path, text):
+    raw = text.encode("utf-8")
+    require(0 < len(raw) <= MAX_BUNDLE_FILE, f"{path}: invalid generated file size")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            require(f.write(raw) == len(raw), f"{path}: short evidence write")
+            f.flush()
+            os.fsync(f.fileno())
     except BaseException:
-        for p in created:
-            p.unlink()
-        directory.rmdir()
+        path.unlink(missing_ok=True)
+        raise
+
+
+def write_bundle(directory, files, recheck=lambda: None):
+    # Never overwrite an existing bundle. A durable in-progress marker
+    # blocks verification of partially created files, including crashes.
+    checked_directory(directory.parent)
+    require(directory.is_absolute() and ".." not in directory.parts,
+            "bundle output must be an absolute canonical path")
+    require(set(files) == set(FILES), "incomplete generated bundle inventory")
+    directory.mkdir(mode=0o700)
+    marker = directory / ".bundle-pending"
+    try:
+        os.chmod(directory, 0o700)
+        write_new(marker, "bundle creation incomplete\n")
+        sync_dir(directory)
+        sync_dir(directory.parent)
+        for name in FILES:
+            write_new(directory / name, files[name])
+        sync_dir(directory)
+        recheck()
+        marker.unlink()
+        sync_dir(directory)
+    except BaseException:
+        # Retain evidence, not a misleading clean rollback. If the final
+        # unlink succeeded before a failed fsync, try to restore pending.
+        try:
+            if not marker.exists():
+                write_new(marker, "bundle creation incomplete\n")
+            sync_dir(directory)
+            sync_dir(directory.parent)
+        except BaseException as error:
+            raise Refuse("bundle creation failed and pending marker durability is uncertain; keep VM stopped") from error
         raise
 
 
 def safe_read(directory, name, guard):
-    with os.fdopen(guard.secure_open(directory / name, os.O_RDONLY | os.O_NONBLOCK)) as f:
-        return f.read()
+    require(name in FILES or name == "ROM.sha256", "unknown bundle member")
+    return stable_bytes(guard.secure_open(directory / name, os.O_RDONLY),
+                        MAX_BUNDLE_FILE, name, private=True).decode("utf-8")
+
+
+def require_complete_bundle(directory):
+    require(not (directory / ".bundle-pending").exists()
+            and not (directory / ".bundle-pending").is_symlink(),
+            "incomplete bundle creation; retain evidence and regenerate offline")
+    require(not (directory / ".seal-pending").exists()
+            and not (directory / ".seal-pending").is_symlink(),
+            "incomplete ROM seal; retain evidence and regenerate offline")
+    members = {p.name for p in directory.iterdir()}
+    require(members in (set(FILES), set(FILES) | {"ROM.sha256"}),
+            "missing or unexpected bundle members")
+
+
+def seal_rom(directory, meta, guard, recheck):
+    # Existing receipt is never overwritten, including after an interrupted
+    # attempt. Keep a separate marker through the final directory sync.
+    require_complete_bundle(directory)
+    receipt = directory / "ROM.sha256"
+    require(not receipt.exists() and not receipt.is_symlink(), "ROM already sealed")
+    sealed = rom_digest(meta, guard)
+    marker = directory / ".seal-pending"
+    write_new(marker, "ROM sealing incomplete\n")
+    try:
+        sync_dir(directory)
+        recheck()
+        require(rom_digest(meta, guard) == sealed, "ROM changed before sealing")
+        write_new(receipt, sealed)
+        sync_dir(directory)
+        recheck()
+        require(rom_digest(meta, guard) == sealed and
+                safe_read(directory, "ROM.sha256", guard) == sealed,
+                "ROM or digest changed during sealing")
+        marker.unlink()
+        sync_dir(directory)
+    except BaseException:
+        try:
+            if not marker.exists():
+                write_new(marker, "ROM sealing incomplete\n")
+            sync_dir(directory)
+        except BaseException as error:
+            raise Refuse("ROM seal failed and pending marker durability is uncertain; keep VM stopped") from error
+        raise
 
 
 def checked_directory(directory):
@@ -380,6 +512,7 @@ def checked_directory(directory):
 
 def verify_bundle(directory, data, vmid, pci, guard, compiler):
     checked_directory(directory)
+    require_complete_bundle(directory)
     record = json.loads(safe_read(directory, "host-map.json", guard),
                         object_pairs_hook=compiler.no_duplicates)
     keys = {"version", "vmid", "guest_phys_bits", "guest_reserved_end", "extra_high_mmio",
@@ -394,6 +527,9 @@ def verify_bundle(directory, data, vmid, pci, guard, compiler):
     for name in FILES:
         require(safe_read(directory, name, guard) == expected[name],
                 f"{name}: bundle changed or current host map/config differs; regenerate offline")
+    require(entries == inventory(data, vmid, selected, meta["db_bar"], pci, guard),
+            "PCI map changed during bundle verification")
+    require_complete_bundle(directory)
     return meta, shlex.split(expected["qemu-args.txt"])
 
 
@@ -415,10 +551,8 @@ def validate_meta(meta):
 def rom_digest(meta, guard):
     rom = Path(meta["rom"])
     checked_directory(rom.parent)
-    with os.fdopen(guard.secure_open(rom, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
-        require(os.fstat(f.fileno()).st_nlink == 1, "ROM must not be hard-linked")
-        image = f.read(262145)
-    require(len(image) == 262144, "expected 256 KiB SeaBIOS image")
+    image = stable_bytes(guard.secure_open(rom, os.O_RDONLY), ROM_BYTES, rom,
+                         exact_size=ROM_BYTES)
     return hashlib.sha256(image).hexdigest() + "  " + rom.name + "\n"
 
 
@@ -530,7 +664,8 @@ def stopped(vmid, guard, runner=None):
     runner = runner or guard.run
     require(runner([guard.QM, "status", vmid]).strip() == "status: stopped",
             f"VM {vmid}: not confirmed stopped")
-    require(not (guard.PID_DIR / (vmid + ".pid")).exists(), f"VM {vmid}: QEMU PID file exists")
+    pidfile = guard.PID_DIR / (vmid + ".pid")
+    require(not pidfile.exists() and not pidfile.is_symlink(), f"VM {vmid}: QEMU PID file exists")
 
 
 def main(argv=None):
@@ -560,10 +695,24 @@ def main(argv=None):
     require(VMID.fullmatch(args.vmid), "invalid VMID")
     require(not args.check_effective_command or args.check_vm and args.verify_bundle is not None,
             "--check-effective-command requires --verify-bundle and --check-vm")
-    guard, compiler = companions()
-    with os.fdopen(guard.secure_open(CONF, os.O_RDONLY)) as f:
-        data = guard.read_config(f.read())
-    guard.require_no_rescan_failure()
+    mutating = args.output_dir is not None or args.seal_rom is not None or args.check_effective_command
+    with locked_companions(mutating) as (guard, compiler):
+        return locked_request(args, guard, compiler)
+
+
+def locked_request(args, guard, compiler):
+    def config_snapshot():
+        guard.require_no_rescan_failure()
+        raw = stable_bytes(guard.secure_open(CONF, os.O_RDONLY), MAX_BUNDLE_FILE, CONF)
+        return guard.read_config(raw.decode("utf-8"))
+
+    data = config_snapshot()
+    boot = guard.boot_id()
+
+    def recheck():
+        require(config_snapshot() == data and guard.boot_id() == boot,
+                "configuration or boot changed during bundle operation")
+
     if args.output_dir is not None:
         require(not args.check_vm and args.gpus is not None and args.guest_phys_bits is not None
                 and args.guest_reserved_end is not None, "generation requires GPUs, guest width and reserved end")
@@ -582,8 +731,14 @@ def main(argv=None):
         # A second read catches a change during generation; this is not a lifetime lock.
         require(entries == inventory(data, args.vmid, canonical_gpus(args.gpus), meta["db_bar"],
                                      PCI, guard), "PCI map changed during generation")
-        stopped(args.vmid, guard)
-        write_bundle(args.output_dir, files)
+        def before_publish():
+            recheck()
+            require(entries == inventory(data, args.vmid, canonical_gpus(args.gpus),
+                                         meta["db_bar"], PCI, guard),
+                    "PCI map changed during bundle creation")
+            stopped(args.vmid, guard)
+        before_publish()
+        write_bundle(args.output_dir, files, recheck=before_publish)
         print(f"Generated reviewed-input bundle for VM {args.vmid}: {args.output_dir}")
         print(files["qemu-args.txt"], end="")
         print("Review, build, seal, configure and verify before startup. No hardware was changed.")
@@ -597,10 +752,20 @@ def main(argv=None):
         if args.seal_rom is not None:
             require(not args.check_vm, "seal and effective VM verification are separate operations")
             stopped(args.vmid, guard)
-            sealed = rom_digest(meta, guard)
-            fd = os.open(directory / "ROM.sha256", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(sealed)
+            # A seal in progress is intentionally rejected by verify_bundle.
+            # Revalidate the observed map and exact bundle bytes without
+            # treating the in-progress directory as a usable bundle.
+            original = {name: safe_read(directory, name, guard) for name in FILES}
+            def before_seal():
+                recheck()
+                stopped(args.vmid, guard)
+                host = json.loads(original["host-map.json"], object_pairs_hook=compiler.no_duplicates)
+                selected = canonical_gpus(",".join(e["bdf"] for e in host["devices"]))
+                entries = inventory(data, args.vmid, selected, meta["db_bar"], PCI, guard)
+                require(artifacts(meta, data, entries, compiler) == original
+                        and all(safe_read(directory, n, guard) == v for n, v in original.items()),
+                        "bundle or host map changed during sealing")
+            seal_rom(directory, meta, guard, before_seal)
             print("Recorded deployed ROM digest; this does not attest its source or qualification.")
         elif args.check_vm:
             require(safe_read(directory, "ROM.sha256", guard) == rom_digest(meta, guard),
@@ -609,6 +774,14 @@ def main(argv=None):
                 stopped(args.vmid, guard)
             check_log(meta, guard)
             verify_vm(args.vmid, expected, guard, meta, effective=args.check_effective_command)
+            require(safe_read(directory, "ROM.sha256", guard) == rom_digest(meta, guard),
+                    "deployed ROM changed during VM verification")
+            check_log(meta, guard)
+            if args.check_effective_command:
+                stopped(args.vmid, guard)
+        require(verify_bundle(directory, data, args.vmid, PCI, guard, compiler) == (meta, expected),
+                "bundle changed during final verification")
+        recheck()
         print(f"Bundle verification PASS for VM {args.vmid}")
 
 
