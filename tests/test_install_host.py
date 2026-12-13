@@ -296,6 +296,68 @@ class Transactions(unittest.TestCase):
         self.assertEqual(self.store.token(), "a"*32)
         self.assertTrue(self.store.pending.exists())
 
+    def test_maintenance_drift_before_later_destination_refused(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        def check():
+            if self.read("/usr/local/sbin/tool") == B["/usr/local/sbin/tool"]:
+                raise i.Refuse("service activated during transaction")
+        with self.assertRaisesRegex(i.Refuse, "service activated"):
+            self.store.finish(two, "after", self.reload, recheck=check)
+        self.assertEqual(self.store.token(), one)
+        self.assertTrue(self.store.pending.exists())
+        self.assertEqual(self.read("/etc/systemd/system/unit.service"),
+                         A["/etc/systemd/system/unit.service"])
+
+    def test_pending_marker_drift_stops_later_writes(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        def check():
+            if self.read("/usr/local/sbin/tool") == B["/usr/local/sbin/tool"]:
+                i.write(self.store.pending, i.encode({"id": two, "action": "rollback"}), 0o600)
+        with self.assertRaisesRegex(i.Refuse, "transaction marker changed"):
+            self.store.finish(two, "after", self.reload, recheck=check)
+        self.assertEqual(self.store.token(), one)
+        self.assertEqual(self.read("/etc/systemd/system/unit.service"),
+                         A["/etc/systemd/system/unit.service"])
+
+    def test_late_maintenance_refusal_preserves_committed_head_and_marker(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        def check():
+            if self.store.token() == two:
+                raise i.Refuse("new VM appeared before commit completion")
+        with self.assertRaisesRegex(i.Refuse, "new VM appeared"):
+            self.store.finish(two, "after", self.reload, recheck=check)
+        self.assertEqual(self.store.token(), two)
+        self.assertTrue(self.store.pending.exists())
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+
+    def test_marker_unlink_sync_failure_restores_interlock(self):
+        one = self.install()
+        two = self.store.stage(B)
+        self.store.begin(two, "install")
+        real_sync = i.syncdir
+        failed = False
+        def fail_once(path):
+            nonlocal failed
+            if path == self.state and not self.store.pending.exists() and not failed:
+                failed = True
+                raise OSError("pending unlink fsync failure")
+            real_sync(path)
+        with patch.object(i, "syncdir", side_effect=fail_once):
+            with self.assertRaisesRegex(OSError, "pending unlink fsync failure"):
+                self.store.finish(two, "after", self.reload)
+        self.assertTrue(failed)
+        self.assertEqual(self.store.token(), two)
+        self.assertEqual(i.load_json(self.store.pending), {"id": two, "action": "install"})
+        self.store.finish(two, "before", self.reload)
+        self.assertEqual(self.store.token(), one)
+
     def test_duplicate_metadata_keys_refused(self):
         token = self.install()
         i.write(self.store.current, ('{"id":"'+token+'","id":"'+token+'"}').encode(), 0o600)
@@ -377,7 +439,7 @@ class Transactions(unittest.TestCase):
 class Maintenance(unittest.TestCase):
     def runner(self, **overrides):
         fields = {"LoadState": "loaded", "ActiveState": "inactive",
-                  "UnitFileState": "disabled", "Job": "0", "DropInPaths": ""}
+                  "UnitFileState": "disabled", "Job": "0", "DropInPaths": "", "FragmentPath": ""}
         fields.update(overrides)
 
         def run(argv):
@@ -400,6 +462,23 @@ class Maintenance(unittest.TestCase):
                           {"LoadState": "masked"}):
             with self.subTest(overrides=overrides), self.assertRaises(i.Refuse):
                 i.check_services(self.runner(**overrides))
+
+    def test_incomplete_duplicate_and_malformed_unit_properties_refused(self):
+        run = self.runner()
+        for change in (lambda text: text + "\nJob=0",
+                       lambda text: "\n".join(x for x in text.splitlines() if not x.startswith("Job=")),
+                       lambda text: text + "\nmalformed"):
+            with self.subTest(change=change), self.assertRaises(i.Refuse):
+                i.check_services(lambda argv: change(run(argv)) if argv[:2] == ["systemctl", "show"]
+                                 else run(argv))
+
+    def test_runtime_readiness_invalidation_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "rescan-ready.json").write_text("old receipt")
+            i.invalidate_runtime_ready(p)
+            self.assertFalse((p / "rescan-ready.json").exists())
+            i.invalidate_runtime_ready(p)
 
     def test_no_pmxcfs_refused(self):
         run = self.runner()
