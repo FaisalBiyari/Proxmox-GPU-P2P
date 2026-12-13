@@ -478,6 +478,32 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(g.Refuse):
                 self.verify(target)
 
+    def test_caller_configuration_mismatch_refused_before_pci(self):
+        with patch.object(g.os,"geteuid",return_value=0), \
+             patch.object(g,"locked_companions",side_effect=lambda _: contextlib.nullcontext((guard,compiler))), \
+             patch.object(guard,"require_no_rescan_failure"), \
+             patch.object(guard,"config_snapshot",return_value=DATA), \
+             patch.object(g,"inventory",side_effect=AssertionError("must not inspect PCI")):
+            with self.assertRaisesRegex(g.Refuse,"configuration differs from caller"):
+                g.main(["--vmid","1003","--verify-bundle","/unused",
+                        "--expected-config-sha256","0"*64])
+
+    def test_generation_late_configuration_drift_leaves_pending(self):
+        target=self.root/"bundle"
+        changed=dict(DATA,P2P_ENABLED="YES")
+        with self.fixture_files(), patch.object(g.os,"geteuid",return_value=0), \
+             patch.object(g,"locked_companions",side_effect=lambda _: contextlib.nullcontext((guard,compiler))), \
+             patch.object(guard,"require_no_rescan_failure"), \
+             patch.object(guard,"config_snapshot",side_effect=[DATA,DATA,changed]), \
+             patch.object(g,"PCI",self.pci), patch.object(g,"stopped"):
+            with self.assertRaisesRegex(g.Refuse,"configuration or boot changed"):
+                g.main(["--vmid","1003","--gpus",f"{A},{B}",
+                        "--guest-phys-bits","44","--guest-reserved-end",str(64*g.GIB),
+                        "--output-dir",str(target)])
+            self.assertTrue((target/".bundle-pending").exists())
+            with self.assertRaisesRegex(g.Refuse,"incomplete"):
+                self.verify(target)
+
     def test_stale_host_bar_map(self):
         target=self.root/"bundle"
         files=self.files()
